@@ -3,10 +3,10 @@ import {
   ArrowDown,
   ArrowRight,
   ArrowUp,
-  Bold,
   Check,
   ChevronDown,
   ChevronRight,
+  Columns2,
   CloudCheck,
   Code2,
   Copy,
@@ -24,13 +24,10 @@ import {
   FolderPlus,
   GitBranch,
   HardDriveDownload,
-  Heading2,
   Image,
   Inbox,
   LayoutGrid,
   Link2,
-  List,
-  ListChecks,
   LoaderCircle,
   Maximize,
   Minus,
@@ -39,6 +36,7 @@ import {
   Pencil,
   Plus,
   Redo2,
+  Settings,
   Square,
   SquarePlus,
   StickyNote,
@@ -70,6 +68,8 @@ function TerminalShape(props: SVGProps<SVGSVGElement>) {
       strokeWidth={2}
       strokeLinecap="round"
       strokeLinejoin="round"
+      aria-hidden={props["aria-label"] === undefined ? true : undefined}
+      focusable="false"
       {...props}
     >
       <rect x="2" y="6" width="20" height="12" rx="6" />
@@ -86,10 +86,10 @@ export const ICONS = {
   ArrowDown,
   ArrowRight,
   ArrowUp,
-  Bold,
   Check,
   ChevronDown,
   ChevronRight,
+  Columns2,
   CloudCheck,
   Code2,
   Copy,
@@ -107,13 +107,10 @@ export const ICONS = {
   FolderPlus,
   GitBranch,
   HardDriveDownload,
-  Heading2,
   Image,
   Inbox,
   LayoutGrid,
   Link2,
-  List,
-  ListChecks,
   LoaderCircle,
   Maximize,
   Minus,
@@ -122,6 +119,7 @@ export const ICONS = {
   Pencil,
   Plus,
   Redo2,
+  Settings,
   Square,
   SquarePlus,
   StickyNote,
@@ -147,5 +145,5 @@ export interface IconProps {
 /** Renders the real bundled SVG; never falls back to a generic glyph. */
 export function Icon({ name, ...rest }: IconProps) {
   const Component = ICONS[name] as IconComponent;
-  return <Component data-icon={name} {...rest} />;
+  return <Component data-icon={name} data-icon-root="" {...rest} />;
 }

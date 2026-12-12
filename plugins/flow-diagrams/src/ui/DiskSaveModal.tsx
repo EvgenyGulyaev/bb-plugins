@@ -17,6 +17,7 @@ interface Listing {
 
 export interface DiskSaveModalProps {
   payload: ExportPayload | null;
+  initialDir?: string;
   onClose: () => void;
   onSaveToDisk: (
     payload: ExportPayload,
@@ -38,6 +39,7 @@ function baseName(path: string): string {
  */
 export function DiskSaveModal({
   payload,
+  initialDir,
   onClose,
   onSaveToDisk,
   onBrowserDownload,
@@ -65,6 +67,14 @@ export function DiskSaveModal({
         setListing(result);
       } catch (cause) {
         if (seq !== loadSeqRef.current) return;
+        // The remembered export folder may have been deleted or unmounted;
+        // fall back to Home instead of leaving the dialog unusable.
+        if (path !== undefined) {
+          setError(null);
+          setLoading(false);
+          void load(undefined);
+          return;
+        }
         setError(cause instanceof Error ? cause.message : String(cause));
       } finally {
         if (seq === loadSeqRef.current) setLoading(false);
@@ -84,10 +94,10 @@ export function DiskSaveModal({
     if (current === null) return;
     setFileName(current.fileName);
     setError(null);
-    void loadRef.current(undefined);
+    void loadRef.current(initialDir);
     // Keyed by the export identity only: re-rendering the same payload keeps
     // the folder the person already navigated to.
-  }, [payloadKey]);
+  }, [payloadKey, initialDir]);
 
   useEffect(() => {
     if (payload === null) return;

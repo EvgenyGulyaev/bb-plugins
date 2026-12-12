@@ -3,17 +3,22 @@ import {
   createFolder,
   deleteDiagram,
   deleteFolder,
+  deleteNote,
   diagramKey,
   getDiagram,
+  getNote,
   listDiagrams,
   listFolders,
+  listNotes,
   moveDiagramToFolder,
+  moveNoteToFolder,
   renameFolder,
   saveDiagram,
+  saveNote,
   type KvLike,
 } from "../src/storage.ts";
 import { createDefaultDiagram } from "../src/graph.ts";
-import type { DiagramDocument } from "../src/types.ts";
+import type { DiagramDocument, NoteDocument } from "../src/types.ts";
 
 const INDEX_KEY = "diagrams:index";
 
@@ -258,5 +263,98 @@ describe("folders", () => {
     expect(parsed?.notes).toBe("");
     const listed = await listDiagrams(kv);
     expect(listed[0]).toMatchObject({ id: "diag_legacy", folderId: null });
+  });
+});
+
+function note(
+  id: string,
+  title: string,
+  folderId: string | null = null,
+): NoteDocument {
+  return {
+    id,
+    title,
+    content: `# ${title}\n`,
+    folderId,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+}
+
+describe("KV standalone notes", () => {
+  it("saves, lists, moves and deletes notes", async () => {
+    const kv = memoryKv();
+    const folder = await createFolder(kv, "Работа");
+    await saveNote(kv, note("note_1", "Идеи"));
+    expect((await listNotes(kv)).map((entry) => entry.id)).toEqual(["note_1"]);
+    expect((await getNote(kv, "note_1"))?.content).toBe("# Идеи\n");
+
+    await moveNoteToFolder(kv, "note_1", folder.id);
+    expect((await getNote(kv, "note_1"))?.folderId).toBe(folder.id);
+    await expect(moveNoteToFolder(kv, "note_1", "missing")).rejects.toThrow(
+      /Папка не найдена/u,
+    );
+
+    expect(await deleteNote(kv, "note_1")).toBe(true);
+    expect(await getNote(kv, "note_1")).toBeNull();
+    expect(await deleteNote(kv, "missing")).toBe(false);
+  });
+
+  it("coerces a missing folder and rebuilds a corrupted notes index", async () => {
+    const kv = memoryKv();
+    await saveNote(kv, note("note_old", "Старая"));
+    kv.map.set("diagrams:notes-index", "garbage");
+    await saveNote(kv, note("note_new", "Новая", "folder_gone"));
+    const listed = await listNotes(kv);
+    expect(listed.map((entry) => entry.id).sort()).toEqual([
+      "note_new",
+      "note_old",
+    ]);
+    expect((await getNote(kv, "note_new"))?.folderId).toBeNull();
+  });
+});
+
+describe("KV two-level folders", () => {
+  it("rejects a third level", async () => {
+    const kv = memoryKv();
+    const l1 = await createFolder(kv, "L1");
+    const l2 = await createFolder(kv, "L2", l1.id);
+    await expect(createFolder(kv, "L3", l2.id)).rejects.toThrow(
+      /Максимум 2 уровня/u,
+    );
+  });
+
+  it("moves L2 items to the parent and promotes L2 when L1 is deleted", async () => {
+    const kv = memoryKv();
+    const l1 = await createFolder(kv, "Работа");
+    const l2 = await createFolder(kv, "Backend", l1.id);
+    await saveDiagram(kv, { ...doc("diag_l2", 1), folderId: l2.id });
+    await saveNote(kv, note("note_l2", "Вложенная", l2.id));
+    await saveDiagram(kv, { ...doc("diag_l1", 2), folderId: l1.id });
+    await saveNote(kv, note("note_l1", "Прямая", l1.id));
+
+    expect(await deleteFolder(kv, l2.id)).toBe(true);
+    // L2's items moved up into L1.
+    expect((await getDiagram(kv, "diag_l2"))?.folderId).toBe(l1.id);
+    expect((await getNote(kv, "note_l2"))?.folderId).toBe(l1.id);
+
+    // A different L2 with its own items must be promoted, not emptied.
+    const promoted = await createFolder(kv, "Promoted", l1.id);
+    await saveDiagram(kv, { ...doc("diag_promoted", 3), folderId: promoted.id });
+    await saveNote(kv, note("note_promoted", "В подпапке", promoted.id));
+
+    expect(await deleteFolder(kv, l1.id)).toBe(true);
+    const folders = await listFolders(kv);
+    expect(folders.map((folder) => folder.id)).toEqual([promoted.id]);
+    expect(folders[0]?.parentId).toBeNull();
+    // Promoted L2 keeps its own items.
+    expect((await getDiagram(kv, "diag_promoted"))?.folderId).toBe(
+      promoted.id,
+    );
+    expect((await getNote(kv, "note_promoted"))?.folderId).toBe(promoted.id);
+    // L1's direct items moved to the root.
+    expect((await getDiagram(kv, "diag_l1"))?.folderId).toBeNull();
+    expect((await getNote(kv, "note_l1"))?.folderId).toBeNull();
+    expect((await getDiagram(kv, "diag_l2"))?.folderId).toBeNull();
   });
 });

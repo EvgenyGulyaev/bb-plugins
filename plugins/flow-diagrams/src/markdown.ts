@@ -41,7 +41,7 @@ export function isSafeUrl(url: string): boolean {
 const INLINE_PATTERN =
   /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(__[^_\n]+__)|(~~[^~\n]+~~)|(\*[^*\n]+\*)|((?<![\p{L}\p{N}])_[^_\n]+_(?![\p{L}\p{N}]))|(\[[^\[\]\n]+\]\((?:[^()\n]|\([^()\n]*\))+\))/gu;
 
-function parseLink(raw: string, href: string, label: string): InlineToken {
+function parseLink(href: string, label: string): InlineToken {
   const safeHref = href.trim();
   if (!isSafeUrl(safeHref)) {
     // Drop the dangerous scheme entirely: the label stays readable text.
@@ -80,7 +80,7 @@ export function parseInlineTokens(source: string): InlineToken[] {
       const link = /^\[([^\[\]]+)\]\(((?:[^()]|\([^()]*\))+)\)$/u.exec(raw);
       const label = link?.[1] ?? "";
       const href = link?.[2] ?? "";
-      tokens.push(parseLink(raw, href, label));
+      tokens.push(parseLink(href, label));
     }
     lastIndex = index + raw.length;
   }

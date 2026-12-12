@@ -35,6 +35,19 @@ describe("icon set", () => {
     expect(rect?.getAttribute("height")).toBe("12");
     expect(rect?.getAttribute("rx")).toBe("6");
   });
+
+  it("marks decorative icons for accessibility and testability", () => {
+    const { container } = render(<Icon name="Settings" />);
+    const svg = container.querySelector("svg");
+    expect(svg?.getAttribute("data-icon-root")).toBe("");
+    expect(svg?.getAttribute("data-icon")).toBe("Settings");
+    expect(svg?.getAttribute("aria-hidden")).toBe("true");
+
+    const { container: terminal } = render(<Icon name="TerminalShape" />);
+    const shape = terminal.querySelector("svg");
+    expect(shape?.getAttribute("aria-hidden")).toBe("true");
+    expect(shape?.getAttribute("focusable")).toBe("false");
+  });
 });
 
 describe("plugin logo", () => {

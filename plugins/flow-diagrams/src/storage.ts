@@ -2,10 +2,15 @@ import {
   type DiagramDocument,
   type DiagramFolder,
   type DiagramSummary,
+  type NoteDocument,
+  type NoteSummary,
   diagramDocumentSchema,
   diagramFolderSchema,
   diagramSummarySchema,
+  noteDocumentSchema,
+  noteSummarySchema,
   summarizeDiagram,
+  summarizeNote,
 } from "./types.ts";
 
 /** The slice of `bb.storage.kv` storage needs; keeps it testable in isolation. */
@@ -17,7 +22,9 @@ export interface KvLike {
 }
 
 const INDEX_KEY = "diagrams:index";
+const NOTES_INDEX_KEY = "diagrams:notes-index";
 const FOLDERS_KEY = "diagrams:folders";
+const NOTE_PREFIX = "note:";
 const DIAGRAM_PREFIX = "diagram:";
 const MAX_FOLDER_NAME = 120;
 /** 256KB per kv value is the host limit; the index stays far below it. */
@@ -44,6 +51,10 @@ function withIndexLock<T>(kv: KvLike, task: () => Promise<T>): Promise<T> {
 
 export function diagramKey(id: string): string {
   return `${DIAGRAM_PREFIX}${id}`;
+}
+
+export function noteKey(id: string): string {
+  return `${NOTE_PREFIX}${id}`;
 }
 
 function newFolderId(): string {
@@ -139,14 +150,23 @@ export async function listFolders(kv: KvLike): Promise<DiagramFolder[]> {
 export async function createFolder(
   kv: KvLike,
   name: string,
+  parentId: string | null = null,
 ): Promise<DiagramFolder> {
   const normalized = normalizeFolderName(name);
   return withIndexLock(kv, async () => {
     const folders = await readFolders(kv);
+    if (parentId !== null) {
+      const parent = folders.find((folder) => folder.id === parentId);
+      if (parent === undefined) throw new Error("Папка не найдена");
+      if (parent.parentId !== null) {
+        throw new Error("Максимум 2 уровня вложенности папок");
+      }
+    }
     const now = Date.now();
     const folder: DiagramFolder = {
       id: newFolderId(),
       name: normalized,
+      parentId,
       createdAt: now,
       updatedAt: now,
     };
@@ -185,26 +205,45 @@ export async function renameFolder(
 export async function deleteFolder(kv: KvLike, id: string): Promise<boolean> {
   return withIndexLock(kv, async () => {
     const folders = await readFolders(kv);
-    if (!folders.some((folder) => folder.id === id)) return false;
-    await writeFolders(
-      kv,
-      folders.filter((folder) => folder.id !== id),
-    );
+    const folder = folders.find((entry) => entry.id === id);
+    if (folder === undefined) return false;
 
-    const keys = await kv.list(DIAGRAM_PREFIX);
-    for (const key of keys) {
+    // Deleting a Level-2 folder moves its items up to the parent Level-1
+    // folder; deleting a Level-1 folder promotes its children to the root and
+    // moves its own direct items to the root.
+    const targetFolderId = folder.parentId ?? null;
+    const remaining = folders
+      .filter((entry) => entry.id !== id)
+      .map((entry) =>
+        entry.parentId === id ? { ...entry, parentId: null } : entry,
+      );
+    await writeFolders(kv, remaining);
+
+    for (const key of await kv.list(DIAGRAM_PREFIX)) {
       const raw = await kv.get<unknown>(key);
       const parsed = diagramDocumentSchema.safeParse(raw);
       if (!parsed.success || parsed.data.folderId !== id) continue;
       await kv.set(key, {
         ...parsed.data,
-        folderId: null,
+        folderId: targetFolderId,
         updatedAt: Date.now(),
       });
     }
+    for (const key of await kv.list(NOTE_PREFIX)) {
+      const raw = await kv.get<unknown>(key);
+      const parsed = noteDocumentSchema.safeParse(raw);
+      if (!parsed.success || parsed.data.folderId !== id) continue;
+      await kv.set(key, {
+        ...parsed.data,
+        folderId: targetFolderId,
+        updatedAt: Date.now(),
+      });
+    }
+
     // Rebuilding from the documents is the safest way to refresh folderId in
     // the index without trusting a possibly stale/corrupted index row.
     await rebuildIndex(kv);
+    await rebuildNotesIndex(kv);
     return true;
   });
 }
@@ -236,6 +275,131 @@ export async function moveDiagramToFolder(
     const next = index.filter((entry) => entry.id !== updated.id);
     next.push(summarizeDiagram(updated));
     await writeIndex(kv, next);
+    return updated;
+  });
+}
+
+async function readNotesIndexState(kv: KvLike): Promise<{
+  summaries: NoteSummary[];
+  valid: boolean;
+}> {
+  const raw = await kv.get<unknown>(NOTES_INDEX_KEY);
+  if (!Array.isArray(raw)) return { summaries: [], valid: false };
+  const summaries: NoteSummary[] = [];
+  for (const entry of raw) {
+    const parsed = noteSummarySchema.safeParse(entry);
+    if (!parsed.success) return { summaries: [], valid: false };
+    summaries.push(parsed.data);
+  }
+  return { summaries, valid: true };
+}
+
+async function writeNotesIndex(
+  kv: KvLike,
+  summaries: NoteSummary[],
+): Promise<void> {
+  const trimmed = [...summaries]
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, MAX_INDEX_ENTRIES);
+  await kv.set(NOTES_INDEX_KEY, trimmed);
+}
+
+async function rebuildNotesIndex(kv: KvLike): Promise<NoteSummary[]> {
+  const keys = await kv.list(NOTE_PREFIX);
+  const summaries: NoteSummary[] = [];
+  for (const key of keys) {
+    const raw = await kv.get<unknown>(key);
+    const parsed = noteDocumentSchema.safeParse(raw);
+    if (parsed.success) summaries.push(summarizeNote(parsed.data));
+  }
+  await writeNotesIndex(kv, summaries);
+  return summaries;
+}
+
+async function notesIndexForMutation(kv: KvLike): Promise<NoteSummary[]> {
+  const state = await readNotesIndexState(kv);
+  return state.valid ? state.summaries : rebuildNotesIndex(kv);
+}
+
+export async function listNotes(kv: KvLike): Promise<NoteSummary[]> {
+  const state = await readNotesIndexState(kv);
+  if (state.valid) return state.summaries;
+  return withIndexLock(kv, () => notesIndexForMutation(kv));
+}
+
+export async function getNote(
+  kv: KvLike,
+  id: string,
+): Promise<NoteDocument | null> {
+  const raw = await kv.get<unknown>(noteKey(id));
+  const parsed = noteDocumentSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
+export async function saveNote(
+  kv: KvLike,
+  note: NoteDocument,
+): Promise<NoteDocument> {
+  const parsed = noteDocumentSchema.parse(note);
+  return withIndexLock(kv, async () => {
+    let document = parsed;
+    if (document.folderId !== null) {
+      const folders = await readFolders(kv);
+      if (!folders.some((folder) => folder.id === document.folderId)) {
+        document = { ...document, folderId: null };
+      }
+    }
+    await kv.set(noteKey(document.id), document);
+    const index = await notesIndexForMutation(kv);
+    const next = index.filter((entry) => entry.id !== document.id);
+    next.push(summarizeNote(document));
+    await writeNotesIndex(kv, next);
+    return document;
+  });
+}
+
+export async function deleteNote(kv: KvLike, id: string): Promise<boolean> {
+  return withIndexLock(kv, async () => {
+    const raw = await kv.get<unknown>(noteKey(id));
+    const existed = raw !== undefined;
+    if (existed) await kv.delete(noteKey(id));
+    const index = await notesIndexForMutation(kv);
+    const hadEntry = index.some((entry) => entry.id === id);
+    if (hadEntry) {
+      await writeNotesIndex(
+        kv,
+        index.filter((entry) => entry.id !== id),
+      );
+    }
+    return existed || hadEntry;
+  });
+}
+
+export async function moveNoteToFolder(
+  kv: KvLike,
+  id: string,
+  folderId: string | null,
+): Promise<NoteDocument | null> {
+  return withIndexLock(kv, async () => {
+    if (folderId !== null) {
+      const folders = await readFolders(kv);
+      if (!folders.some((folder) => folder.id === folderId)) {
+        throw new Error("Папка не найдена");
+      }
+    }
+    const raw = await kv.get<unknown>(noteKey(id));
+    const parsed = noteDocumentSchema.safeParse(raw);
+    if (!parsed.success) return null;
+    const updated: NoteDocument = {
+      ...parsed.data,
+      folderId,
+      updatedAt: Date.now(),
+    };
+    await kv.set(noteKey(id), updated);
+    const index = await notesIndexForMutation(kv);
+    const next = index.filter((entry) => entry.id !== id);
+    next.push(summarizeNote(updated));
+    await writeNotesIndex(kv, next);
     return updated;
   });
 }

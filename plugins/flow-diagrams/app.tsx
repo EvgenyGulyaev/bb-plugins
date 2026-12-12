@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { MouseEvent as ReactMouseEvent } from "react";
+import type { MouseEvent as ReactMouseEvent, ReactElement } from "react";
 import { createPortal } from "react-dom";
 import {
   definePluginApp,
@@ -30,6 +30,7 @@ import {
   buildExportPayload,
   type ExportFormat,
   type ExportPayload,
+  fileSlug,
   triggerBrowserDownload,
   tryNativeSaveFilePicker,
 } from "./src/save-file.ts";
@@ -37,7 +38,10 @@ import {
   type DiagramDocument,
   type DiagramFolder,
   type DiagramSummary,
+  type NoteDocument,
+  type NoteSummary,
   summarizeDiagram,
+  summarizeNote,
 } from "./src/types.ts";
 import { parseDiagramJson } from "./src/uml.ts";
 import { DiagramCanvas } from "./src/ui/DiagramCanvas.tsx";
@@ -48,6 +52,15 @@ import {
   type RightPanel,
 } from "./src/ui/NotesDrawer.tsx";
 import { ActionTooltip } from "./src/ui/Tooltip.tsx";
+import {
+  StandaloneNoteEditor,
+  type NoteSaveStatus,
+} from "./src/ui/StandaloneNoteEditor.tsx";
+import {
+  StorageSettingsForm,
+  StorageSettingsSection,
+  type StorageState,
+} from "./src/ui/StorageSettings.tsx";
 
 const PANEL_PATH = "diagrams";
 const HISTORY_LIMIT = 50;
@@ -188,6 +201,14 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
 
   const [summaries, setSummaries] = useState<DiagramSummary[]>([]);
   const [folders, setFolders] = useState<DiagramFolder[]>([]);
+  const [notes, setNotes] = useState<NoteSummary[]>([]);
+  const [activeNote, setActiveNote] = useState<NoteDocument | null>(null);
+  const [noteSaveStatus, setNoteSaveStatus] = useState<NoteSaveStatus>("idle");
+  const [pendingDeleteNoteId, setPendingDeleteNoteId] = useState<string | null>(
+    null,
+  );
+  const [storageState, setStorageState] = useState<StorageState | null>(null);
+  const [storageModalOpen, setStorageModalOpen] = useState(false);
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
@@ -212,7 +233,13 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
   const [folderNameDraft, setFolderNameDraft] = useState("");
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
-  const [moveMenuFor, setMoveMenuFor] = useState<string | null>(null);
+  const [newFolderParentId, setNewFolderParentId] = useState<string | null>(
+    null,
+  );
+  const [moveMenuFor, setMoveMenuFor] = useState<{
+    kind: "diagram" | "note";
+    id: string;
+  } | null>(null);
   const [moveMenuAnchor, setMoveMenuAnchor] = useState<{
     top: number;
     left: number;
@@ -227,6 +254,14 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
   const saveSeqRef = useRef(0);
   const saveStatusRef = useRef<SaveStatus>("idle");
   const pendingSaveRef = useRef<DiagramDocument | null>(null);
+  const activeNoteRef = useRef<NoteDocument | null>(null);
+  activeNoteRef.current = activeNote;
+  const lastSavedNoteRef = useRef<NoteDocument | null>(null);
+  const noteDirtyRef = useRef(false);
+  const pendingNoteRef = useRef<NoteDocument | null>(null);
+  const noteSeqRef = useRef(0);
+  const noteLoadSeqRef = useRef(0);
+  const noteDebounceTimerRef = useRef<number | null>(null);
   const debounceTimerRef = useRef<number | null>(null);
   const bootstrappedRef = useRef(false);
   const initialSubPathRef = useRef(subPath);
@@ -248,6 +283,13 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
     if (debounceTimerRef.current !== null) {
       window.clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
+    }
+  }, []);
+
+  const clearNoteDebounce = useCallback(() => {
+    if (noteDebounceTimerRef.current !== null) {
+      window.clearTimeout(noteDebounceTimerRef.current);
+      noteDebounceTimerRef.current = null;
     }
   }, []);
 
@@ -273,6 +315,15 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
     );
     return () => window.clearTimeout(timer);
   }, [pendingDeleteId]);
+
+  useEffect(() => {
+    if (pendingDeleteNoteId === null) return;
+    const timer = window.setTimeout(
+      () => setPendingDeleteNoteId(null),
+      DELETE_CONFIRM_MS,
+    );
+    return () => window.clearTimeout(timer);
+  }, [pendingDeleteNoteId]);
 
   useEffect(() => {
     if (pendingDeleteFolderId === null) return;
@@ -322,13 +373,82 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
     return performSave(pending);
   }, [clearDebounce, performSave]);
 
+  const performNoteSave = useCallback(
+    async (snapshot: NoteDocument): Promise<boolean> => {
+      const seq = ++noteSeqRef.current;
+      setNoteSaveStatus("saving");
+      try {
+        const payload =
+          snapshot.title.trim() === ""
+            ? { ...snapshot, title: "Без названия" }
+            : snapshot;
+        const result = await rpc.call("notes_save", { note: payload });
+        if (seq !== noteSeqRef.current) return false;
+        if (activeNoteRef.current?.id !== result.note.id) return false;
+        lastSavedNoteRef.current = snapshot;
+        noteDirtyRef.current = activeNoteRef.current !== snapshot;
+        setNoteSaveStatus("saved");
+        setNotes((previous) => [
+          summarizeNote(result.note),
+          ...previous.filter((entry) => entry.id !== result.note.id),
+        ]);
+        return true;
+      } catch (cause) {
+        if (seq !== noteSeqRef.current) return false;
+        setNoteSaveStatus("error");
+        report(cause);
+        if (activeNoteRef.current === snapshot) pendingNoteRef.current = snapshot;
+        return false;
+      }
+    },
+    [rpc, report],
+  );
+
+  const flushPendingNoteSave = useCallback(async (): Promise<boolean> => {
+    clearNoteDebounce();
+    const pending = pendingNoteRef.current;
+    pendingNoteRef.current = null;
+    if (pending === null) return true;
+    return performNoteSave(pending);
+  }, [clearNoteDebounce, performNoteSave]);
+
+  /** Flushes both editors before any navigation that could drop work. */
+  const flushAll = useCallback(async (): Promise<boolean> => {
+    const diagramOk = await flushPendingSave();
+    if (!diagramOk) return false;
+    return flushPendingNoteSave();
+  }, [flushPendingSave, flushPendingNoteSave]);
+
+  /** Closes the note editor and invalidates any in-flight note load. */
+  const closeActiveNote = useCallback(() => {
+    noteLoadSeqRef.current += 1;
+    lastSavedNoteRef.current = null;
+    noteDirtyRef.current = false;
+    pendingNoteRef.current = null;
+    clearNoteDebounce();
+    setNoteSaveStatus("idle");
+    setActiveNote(null);
+    setPendingDeleteNoteId(null);
+  }, [clearNoteDebounce]);
+
   const refreshCatalog = useCallback(async () => {
     try {
       const listed = await rpc.call("diagrams_list", null);
       setSummaries(listed.diagrams);
+      setNotes(listed.notes);
       setFolders(listed.folders);
+      return listed;
     } catch {
       // A transient catalog failure must not clear the open diagram.
+      return null;
+    }
+  }, [rpc]);
+
+  const refreshSettings = useCallback(async () => {
+    try {
+      setStorageState(await rpc.call("settings_get", null));
+    } catch {
+      // Settings are optional for the editor itself.
     }
   }, [rpc]);
 
@@ -337,9 +457,10 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
       id: string,
       options: { silent?: boolean; navigate?: boolean } = {},
     ) => {
-      const canLeave = await flushPendingSave();
+      const canLeave = await flushAll();
       if (!canLeave) return;
       const seq = ++loadSeqRef.current;
+      if (options.silent !== true) noteLoadSeqRef.current += 1;
       saveSeqRef.current += 1;
       try {
         const result = await rpc.call("diagrams_get", { id });
@@ -351,6 +472,8 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
         dirtyRef.current = false;
         updateSaveStatus("saved");
         setEditor({ doc: result.diagram, past: [], future: [] });
+        // Background realtime loads must not close an open standalone note.
+        if (options.silent !== true) closeActiveNote();
         clearSelection();
         setPendingDeleteId(null);
         setMoveMenuFor(null);
@@ -363,11 +486,12 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
       }
     },
     [
-      flushPendingSave,
+      flushAll,
       rpc,
       clearDebounce,
       updateSaveStatus,
       clearSelection,
+      closeActiveNote,
       navigate,
       report,
     ],
@@ -383,6 +507,7 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
         if (cancelled) return;
         const list = listed.diagrams;
         setSummaries(list);
+        setNotes(listed.notes);
         setFolders(listed.folders);
         const wanted = decodeSegment(initialSubPathRef.current);
         const target =
@@ -413,11 +538,12 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
       }
     };
     void bootstrap();
+    void refreshSettings();
     return () => {
       cancelled = true;
     };
     // Runs once per mount; later deep links are handled by the subPath effect.
-  }, [rpc, report, updateSaveStatus]);
+  }, [rpc, report, updateSaveStatus, refreshSettings]);
 
   // Deep links after the first render (sidebar navigation, back/forward).
   useEffect(() => {
@@ -430,20 +556,111 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
 
   // Realtime: another window saved/deleted a diagram or changed folders.
   useRealtime("diagrams-changed", (payload) => {
-    void refreshCatalog();
     const event = (payload ?? {}) as {
       action?: string;
       diagramId?: string;
+      noteId?: string;
       folderId?: string;
+      targetFolderId?: string | null;
       updatedAt?: number;
     };
+
+    if (event.action === "storage-changed") {
+      void (async () => {
+        const listed = await refreshCatalog();
+        void refreshSettings();
+        const note = activeNoteRef.current;
+        if (note !== null && !noteDirtyRef.current) {
+          const stillExists =
+            listed === null || listed.notes.some((entry) => entry.id === note.id);
+          if (stillExists) {
+            void openNote(note.id, { silent: true });
+            return;
+          }
+          closeActiveNote();
+        }
+        const current = docRef.current;
+        if (current === null || dirtyRef.current) return;
+        if (
+          listed === null ||
+          listed.diagrams.some((entry) => entry.id === current.id)
+        ) {
+          void loadDiagram(current.id, { silent: true });
+          return;
+        }
+        const next = listed.diagrams[0];
+        if (next !== undefined) {
+          void loadDiagram(next.id, { silent: true, navigate: true });
+          return;
+        }
+        lastSavedDocRef.current = null;
+        dirtyRef.current = false;
+        setEditor(null);
+        clearSelection();
+      })();
+      return;
+    }
+
+    void refreshCatalog();
+
+    if (
+      event.action === "note-deleted" &&
+      event.noteId === activeNoteRef.current?.id
+    ) {
+      closeActiveNote();
+      return;
+    }
+    if (
+      event.action === "note-moved" &&
+      event.noteId !== undefined &&
+      event.noteId === activeNoteRef.current?.id
+    ) {
+      const note = activeNoteRef.current;
+      const patched = { ...note, folderId: event.folderId ?? null };
+      if (!noteDirtyRef.current) lastSavedNoteRef.current = patched;
+      setActiveNote(patched);
+      return;
+    }
+    if (
+      event.action === "note-saved" &&
+      event.noteId !== undefined &&
+      event.noteId === activeNoteRef.current?.id &&
+      (event.updatedAt ?? 0) > (activeNoteRef.current?.updatedAt ?? 0) &&
+      !noteDirtyRef.current &&
+      Date.now() - lastLocalEditAt.current > REMOTE_RELOAD_GUARD_MS
+    ) {
+      void openNote(event.noteId, { silent: true });
+      return;
+    }
+
+    if (event.action === "folder-deleted" && event.folderId !== undefined) {
+      const target = event.targetFolderId ?? null;
+      const note = activeNoteRef.current;
+      if (note !== null && note.folderId === event.folderId) {
+        const patched = { ...note, folderId: target };
+        if (!noteDirtyRef.current) lastSavedNoteRef.current = patched;
+        setActiveNote(patched);
+      }
+      const folderDoc = docRef.current;
+      if (folderDoc !== null && folderDoc.folderId === event.folderId) {
+        const patched = { ...folderDoc, folderId: target };
+        if (!dirtyRef.current) lastSavedDocRef.current = patched;
+        setEditor((state) =>
+          state === null || state.doc.id !== folderDoc.id
+            ? state
+            : { ...state, doc: patched },
+        );
+      }
+      return;
+    }
+
     const current = docRef.current;
     if (current === null) return;
 
+    // Only a clean document can become the new persistence baseline; dirty
+    // charts keep their edits and autosave them with the new folder later.
     const patchFolder = (folderId: string | null) => {
       const patched = { ...current, folderId };
-      // Only a clean document can become the new persistence baseline; dirty
-      // charts keep their edits and autosave them with the new folder later.
       if (!dirtyRef.current) lastSavedDocRef.current = patched;
       setEditor((state) =>
         state === null || state.doc.id !== current.id
@@ -452,14 +669,6 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
       );
     };
 
-    if (
-      event.action === "folder-deleted" &&
-      event.folderId !== undefined &&
-      event.folderId === current.folderId
-    ) {
-      patchFolder(null);
-      return;
-    }
     if (
       event.action === "moved" &&
       event.diagramId === current.id
@@ -499,6 +708,22 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
     return clearDebounce;
   }, [doc, performSave, clearDebounce]);
 
+  // Debounced autosave for the standalone note editor.
+  useEffect(() => {
+    if (activeNote === null) return;
+    if (activeNote === lastSavedNoteRef.current) return;
+    pendingNoteRef.current = activeNote;
+    noteDirtyRef.current = true;
+    clearNoteDebounce();
+    noteDebounceTimerRef.current = window.setTimeout(() => {
+      noteDebounceTimerRef.current = null;
+      const pending = pendingNoteRef.current;
+      pendingNoteRef.current = null;
+      if (pending !== null) void performNoteSave(pending);
+    }, AUTOSAVE_DELAY_MS);
+    return clearNoteDebounce;
+  }, [activeNote, performNoteSave, clearNoteDebounce]);
+
   // Unmount: fire the pending snapshot so leaving the panel never loses edits.
   const rpcRef = useRef(rpc);
   rpcRef.current = rpc;
@@ -509,6 +734,17 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
       if (pending !== null) {
         void rpcRef.current
           .call("diagrams_save", { diagram: pending })
+          .catch(() => undefined);
+      }
+      const pendingNote = pendingNoteRef.current;
+      pendingNoteRef.current = null;
+      if (pendingNote !== null) {
+        const payload =
+          pendingNote.title.trim() === ""
+            ? { ...pendingNote, title: "Без названия" }
+            : pendingNote;
+        void rpcRef.current
+          .call("notes_save", { note: payload })
           .catch(() => undefined);
       }
     },
@@ -605,8 +841,9 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
 
   const createDiagram = useCallback(
     async (folderId: string | null = null) => {
-      const canLeave = await flushPendingSave();
+      const canLeave = await flushAll();
       if (!canLeave) return;
+      closeActiveNote();
       try {
         const fresh: DiagramDocument = {
           ...createDefaultDiagram(`Диаграмма ${summaries.length + 1}`),
@@ -637,7 +874,8 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
       }
     },
     [
-      flushPendingSave,
+      flushAll,
+      closeActiveNote,
       rpc,
       summaries.length,
       clearSelection,
@@ -649,8 +887,9 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
 
   const removeDiagram = useCallback(
     async (id: string) => {
-      const canLeave = await flushPendingSave();
+      const canLeave = await flushAll();
       if (!canLeave) return;
+      closeActiveNote();
       try {
         await rpc.call("diagrams_delete", { id });
         const listed = await rpc.call("diagrams_list", null);
@@ -672,7 +911,7 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
         report(cause);
       }
     },
-    [flushPendingSave, rpc, clearSelection, loadDiagram, report],
+    [flushAll, closeActiveNote, rpc, clearSelection, loadDiagram, report],
   );
 
   const requestDelete = useCallback(
@@ -693,20 +932,33 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
     const name = newFolderName.trim();
     if (name === "") {
       setCreatingFolder(false);
+      setNewFolderParentId(null);
       return;
     }
     creatingFolderBusyRef.current = true;
+    const parentId = newFolderParentId;
     try {
-      const result = await rpc.call("folders_create", { name });
+      const result = await rpc.call("folders_create", {
+        name,
+        parentId,
+      });
       setFolders((previous) => sortFolders([...previous, result.folder]));
+      if (parentId !== null) {
+        setCollapsedFolders((previous) => {
+          const next = new Set(previous);
+          next.delete(parentId);
+          return next;
+        });
+      }
       setNewFolderName("");
       setCreatingFolder(false);
+      setNewFolderParentId(null);
     } catch (cause) {
       report(cause);
     } finally {
       creatingFolderBusyRef.current = false;
     }
-  }, [newFolderName, rpc, report]);
+  }, [newFolderName, newFolderParentId, rpc, report]);
 
   const commitRenameFolder = useCallback(async () => {
     const id = renamingFolderId;
@@ -728,23 +980,48 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
 
   const removeFolder = useCallback(
     async (id: string) => {
-      const canLeave = await flushPendingSave();
+      const canLeave = await flushAll();
       if (!canLeave) return;
+      const folder = folders.find((entry) => entry.id === id);
+      const targetFolderId = folder?.parentId ?? null;
       try {
         await rpc.call("folders_delete", { id });
-        setFolders((previous) => previous.filter((folder) => folder.id !== id));
-        // Diagrams are never deleted: they move to the root.
+        setFolders((previous) =>
+          previous
+            .filter((entry) => entry.id !== id)
+            .map((entry) =>
+              entry.parentId === id ? { ...entry, parentId: null } : entry,
+            ),
+        );
+        // Items are never deleted: L2 moves to its parent L1, L1 items to root.
         setSummaries((previous) =>
           previous.map((entry) =>
-            entry.folderId === id ? { ...entry, folderId: null } : entry,
+            entry.folderId === id
+              ? { ...entry, folderId: targetFolderId }
+              : entry,
+          ),
+        );
+        setNotes((previous) =>
+          previous.map((entry) =>
+            entry.folderId === id
+              ? { ...entry, folderId: targetFolderId }
+              : entry,
           ),
         );
         setPendingDeleteFolderId(null);
+        if (activeNoteRef.current?.folderId === id) {
+          const patchedNote = {
+            ...activeNoteRef.current,
+            folderId: targetFolderId,
+          };
+          if (!noteDirtyRef.current) lastSavedNoteRef.current = patchedNote;
+          setActiveNote(patchedNote);
+        }
         const current = docRef.current;
         if (current !== null && current.folderId === id) {
           // Folder bookkeeping only: never touch nodes/edges/notes or mark a
           // clean document dirty after the server already persisted the move.
-          const patched = { ...current, folderId: null };
+          const patched = { ...current, folderId: targetFolderId };
           if (!dirtyRef.current) lastSavedDocRef.current = patched;
           setEditor((state) =>
             state === null || state.doc.id !== current.id
@@ -756,7 +1033,7 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
         report(cause);
       }
     },
-    [flushPendingSave, rpc, report],
+    [flushAll, rpc, report, folders],
   );
 
   const requestDeleteFolder = useCallback(
@@ -773,7 +1050,7 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
   const moveDiagram = useCallback(
     async (id: string, folderId: string | null) => {
       setMoveMenuFor(null);
-      const canLeave = await flushPendingSave();
+      const canLeave = await flushAll();
       if (!canLeave) return;
       try {
         const result = await rpc.call("diagrams_move_folder", {
@@ -805,8 +1082,163 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
         report(cause);
       }
     },
-    [flushPendingSave, rpc, report],
+    [flushAll, rpc, report],
   );
+
+  const openNote = useCallback(
+    async (id: string, options: { silent?: boolean } = {}) => {
+      const canLeave = await flushAll();
+      if (!canLeave) return;
+      const seq = ++noteLoadSeqRef.current;
+      try {
+        const result = await rpc.call("notes_get", { id });
+        if (seq !== noteLoadSeqRef.current) return;
+        if (options.silent === true && noteDirtyRef.current) return;
+        lastSavedNoteRef.current = result.note;
+        pendingNoteRef.current = null;
+        clearNoteDebounce();
+        noteDirtyRef.current = false;
+        setNoteSaveStatus("saved");
+        setActiveNote(result.note);
+        setPendingDeleteNoteId(null);
+      } catch (cause) {
+        if (options.silent !== true) report(cause);
+      }
+    },
+    [flushAll, rpc, clearNoteDebounce, report],
+  );
+
+  const createNote = useCallback(
+    async (folderId: string | null = null) => {
+      const canLeave = await flushAll();
+      if (!canLeave) return;
+      const now = Date.now();
+      const note: NoteDocument = {
+        id: `note_${now.toString(36)}${Math.random().toString(36).slice(2, 8)}`,
+        title: "Новая заметка",
+        content: "# Новая заметка\n",
+        folderId,
+        createdAt: now,
+        updatedAt: now,
+      };
+      try {
+        const saved = await rpc.call("notes_save", { note });
+        setNotes((previous) => [summarizeNote(saved.note), ...previous]);
+        lastSavedNoteRef.current = saved.note;
+        noteDirtyRef.current = false;
+        setNoteSaveStatus("saved");
+        setActiveNote(saved.note);
+      } catch (cause) {
+        report(cause);
+      }
+    },
+    [flushAll, rpc, report],
+  );
+
+  const updateNote = useCallback(
+    (patch: Partial<Pick<NoteDocument, "title" | "content">>) => {
+      noteLoadSeqRef.current += 1;
+      lastLocalEditAt.current = Date.now();
+      setActiveNote((current) =>
+        current === null
+          ? current
+          : { ...current, ...patch, updatedAt: Date.now() },
+      );
+      noteDirtyRef.current = true;
+    },
+    [],
+  );
+
+  const removeNote = useCallback(
+    async (id: string) => {
+      const canLeave = await flushAll();
+      if (!canLeave) return;
+      try {
+        await rpc.call("notes_delete", { id });
+        setNotes((previous) => previous.filter((entry) => entry.id !== id));
+        setPendingDeleteNoteId(null);
+        if (activeNoteRef.current?.id === id) closeActiveNote();
+      } catch (cause) {
+        report(cause);
+      }
+    },
+    [flushAll, closeActiveNote, rpc, report],
+  );
+
+  const requestDeleteNote = useCallback(
+    (id: string) => {
+      if (pendingDeleteNoteId === id) {
+        void removeNote(id);
+        return;
+      }
+      setPendingDeleteNoteId(id);
+    },
+    [pendingDeleteNoteId, removeNote],
+  );
+
+  const moveNote = useCallback(
+    async (id: string, folderId: string | null) => {
+      setMoveMenuFor(null);
+      const canLeave = await flushAll();
+      if (!canLeave) return;
+      try {
+        const result = await rpc.call("notes_move_folder", { id, folderId });
+        setNotes((previous) => [
+          summarizeNote(result.note),
+          ...previous.filter((entry) => entry.id !== id),
+        ]);
+        if (activeNoteRef.current?.id === id) {
+          const patched = { ...activeNoteRef.current, folderId };
+          if (!noteDirtyRef.current) lastSavedNoteRef.current = patched;
+          setActiveNote(patched);
+        }
+        toast.success(
+          folderId === null
+            ? "Заметка перемещена в «Без папки»"
+            : "Заметка перемещена в папку",
+        );
+      } catch (cause) {
+        report(cause);
+      }
+    },
+    [flushAll, rpc, report],
+  );
+
+  const copyNote = useCallback(async () => {
+    const current = activeNoteRef.current;
+    if (current === null) return;
+    try {
+      await navigator.clipboard.writeText(current.content);
+      toast.success("Заметка скопирована как Markdown");
+    } catch (cause) {
+      report(cause);
+    }
+  }, [report]);
+
+  const saveNoteAsFile = useCallback(async () => {
+    const current = activeNoteRef.current;
+    if (current === null) return;
+    const payload: ExportPayload = {
+      format: "markdown-notes",
+      fileName: `${fileSlug(current.title)}.md`,
+      mimeType: "text/markdown",
+      extension: ".md",
+      content: current.content,
+      encoding: "utf8",
+      rpcContent: current.content,
+    };
+    try {
+      const outcome = await tryNativeSaveFilePicker(payload);
+      if (outcome === "saved") {
+        toast.success(`Сохранено: ${payload.fileName}`);
+        return;
+      }
+      if (outcome === "cancelled") return;
+      setSavePayload(payload);
+    } catch (cause) {
+      report(cause);
+    }
+  }, [report]);
 
   const toggleFolder = useCallback((id: string) => {
     setCollapsedFolders((previous) => {
@@ -833,6 +1265,8 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      // The note editor owns its shortcuts; never mutate the hidden diagram.
+      if (activeNoteRef.current !== null) return;
       const target = event.target as HTMLElement | null;
       if (
         target !== null &&
@@ -929,8 +1363,9 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
     async (file: File) => {
       try {
         const parsed = parseDiagramJson(await file.text());
-        const canLeave = await flushPendingSave();
+        const canLeave = await flushAll();
         if (!canLeave) return;
+        closeActiveNote();
         const now = Date.now();
         const imported: DiagramDocument = {
           ...parsed,
@@ -958,7 +1393,8 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
       }
     },
     [
-      flushPendingSave,
+      flushAll,
+      closeActiveNote,
       rpc,
       clearSelection,
       updateSaveStatus,
@@ -968,22 +1404,39 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
   );
 
   const selectedSummary = summaries.find((entry) => entry.id === doc?.id);
-  const moveEntry =
+  const moveTarget =
     moveMenuFor === null
       ? null
-      : (summaries.find((entry) => entry.id === moveMenuFor) ?? null);
+      : moveMenuFor.kind === "diagram"
+        ? (summaries.find((entry) => entry.id === moveMenuFor.id) ?? null)
+        : (notes.find((entry) => entry.id === moveMenuFor.id) ?? null);
+  const moveTargetTitle = moveTarget?.title ?? "";
+  const levelOneFolders = folders.filter((folder) => folder.parentId === null);
+  const childFolders = (id: string) =>
+    folders.filter((folder) => folder.parentId === id);
   const busy = saveStatus === "saving";
   const armedDelete = doc !== null && pendingDeleteId === doc.id;
   const folderIds = new Set(folders.map((folder) => folder.id));
   const rootDiagrams = summaries.filter(
     (entry) => entry.folderId === null || !folderIds.has(entry.folderId),
   );
+  const rootNotes = notes.filter(
+    (entry) => entry.folderId === null || !folderIds.has(entry.folderId),
+  );
+  const storageLabel =
+    storageState?.mode === "fs"
+      ? (storageState.resolvedStorageDir
+          .split(/[\\/]/u)
+          .filter((part) => part !== "")
+          .pop() ?? "Папка")
+      : "База BB";
 
   const openMoveMenu = (
     event: ReactMouseEvent<HTMLButtonElement>,
+    kind: "diagram" | "note",
     entryId: string,
   ) => {
-    if (moveMenuFor === entryId) {
+    if (moveMenuFor?.kind === kind && moveMenuFor.id === entryId) {
       setMoveMenuFor(null);
       return;
     }
@@ -1002,7 +1455,7 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
       Math.min(rect.right - width, window.innerWidth - width - 8),
     );
     setMoveMenuAnchor({ top, left });
-    setMoveMenuFor(entryId);
+    setMoveMenuFor({ kind, id: entryId });
   };
 
   const renderDiagramRow = (entry: DiagramSummary) => {
@@ -1042,7 +1495,7 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
           <ActionTooltip label="Переместить в другую папку">
             <button
               type="button"
-              onClick={(event) => openMoveMenu(event, entry.id)}
+              onClick={(event) => openMoveMenu(event, "diagram", entry.id)}
               aria-label={`Переместить «${entry.title}» в папку`}
               className="grid size-6 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
             >
@@ -1075,6 +1528,328 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
     );
   };
 
+  const renderNoteRow = (entry: NoteSummary) => {
+    const isArmed = pendingDeleteNoteId === entry.id;
+    const isActive = activeNote?.id === entry.id;
+    return (
+      <li
+        key={entry.id}
+        className="group relative"
+        draggable
+        onDragStart={(event) => {
+          event.dataTransfer.setData("text/flow-note", entry.id);
+          event.dataTransfer.effectAllowed = "move";
+        }}
+      >
+        <ActionTooltip label={`Открыть заметку «${entry.title}»`}>
+          <button
+            type="button"
+            onClick={() => void openNote(entry.id)}
+            aria-current={isActive}
+            aria-label={`Открыть заметку «${entry.title}»`}
+            className={cn(
+              "w-full cursor-pointer rounded-lg border px-2.5 py-2 pr-14 text-left transition-colors",
+              isActive
+                ? "border-primary/40 bg-primary/10"
+                : "border-transparent hover:bg-muted",
+            )}
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <Icon
+                name="FileText"
+                className="size-3.5 shrink-0 text-muted-foreground"
+              />
+              <span className="truncate text-sm font-medium">
+                {entry.title}
+              </span>
+              <span className="shrink-0 rounded border border-border px-1 text-[9px] text-muted-foreground">
+                .md
+              </span>
+            </span>
+            <span className="mt-0.5 block text-[11px] text-muted-foreground">
+              {formatUpdatedAt(entry.updatedAt)}
+            </span>
+          </button>
+        </ActionTooltip>
+        <div className="absolute right-1 top-1 flex items-center">
+          <ActionTooltip label="Переместить заметку в другую папку">
+            <button
+              type="button"
+              onClick={(event) => openMoveMenu(event, "note", entry.id)}
+              aria-label={`Переместить заметку «${entry.title}» в папку`}
+              className="grid size-6 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              <Icon name="FolderInput" className="size-3.5" />
+            </button>
+          </ActionTooltip>
+          <ActionTooltip
+            label={isArmed ? "Нажмите ещё раз, чтобы удалить" : "Удалить заметку"}
+          >
+            <button
+              type="button"
+              onClick={() => requestDeleteNote(entry.id)}
+              aria-label={
+                isArmed
+                  ? `Подтвердить удаление заметки «${entry.title}»`
+                  : `Удалить заметку «${entry.title}»`
+              }
+              className={cn(
+                "grid size-6 cursor-pointer place-items-center rounded-md",
+                isArmed
+                  ? "bg-destructive/10 text-destructive"
+                  : "text-muted-foreground hover:bg-destructive/10 hover:text-destructive",
+              )}
+            >
+              <Icon name={isArmed ? "Check" : "Trash2"} className="size-3.5" />
+            </button>
+          </ActionTooltip>
+        </div>
+      </li>
+    );
+  };
+
+  const renderCreateFolderInput = (
+    parentId: string | null,
+    extraClass = "",
+  ): ReactElement => {
+    const parentName =
+      parentId === null
+        ? ""
+        : (folders.find((entry) => entry.id === parentId)?.name ?? "");
+    return (
+      <div
+        className={cn(
+          "mb-2 flex items-center gap-1 rounded-md border border-primary/40 bg-card px-1.5 py-1",
+          extraClass,
+        )}
+      >
+        <Icon name="Folder" className="size-3.5 text-muted-foreground" />
+        <input
+          autoFocus
+          value={newFolderName}
+          maxLength={120}
+          onChange={(event) => setNewFolderName(event.target.value)}
+          onBlur={() => void createFolder()}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              void createFolder();
+            }
+            if (event.key === "Escape") {
+              setCreatingFolder(false);
+              setNewFolderParentId(null);
+            }
+          }}
+          placeholder={
+            parentId === null
+              ? "Название папки"
+              : `Название подпапки в «${parentName}»`
+          }
+          aria-label="Название новой папки"
+          className="min-w-0 flex-1 bg-transparent text-sm outline-none"
+        />
+      </div>
+    );
+  };
+
+  const renderFolderBlock = (
+    folder: DiagramFolder,
+    depth: 0 | 1,
+  ): ReactElement => {
+    const collapsed = collapsedFolders.has(folder.id);
+    const armed = pendingDeleteFolderId === folder.id;
+    const folderDiagrams = summaries.filter(
+      (entry) => entry.folderId === folder.id,
+    );
+    const folderNotes = notes.filter((entry) => entry.folderId === folder.id);
+    const children = depth === 0 ? childFolders(folder.id) : [];
+    const empty = folderDiagrams.length + folderNotes.length === 0;
+    return (
+      <li
+        key={folder.id}
+        className="rounded-lg border border-transparent hover:border-border/60"
+        onDragOver={(event) => event.preventDefault()}
+        onDrop={(event) => {
+          event.stopPropagation();
+          const diagramId = event.dataTransfer.getData("text/flow-diagram");
+          const noteId = event.dataTransfer.getData("text/flow-note");
+          if (diagramId !== "") void moveDiagram(diagramId, folder.id);
+          else if (noteId !== "") void moveNote(noteId, folder.id);
+        }}
+      >
+        <div
+          className={cn("flex items-center gap-1 py-1", depth === 0 ? "px-1" : "pl-6 pr-1")}
+        >
+          <ActionTooltip label={collapsed ? "Развернуть папку" : "Свернуть папку"}>
+            <button
+              type="button"
+              onClick={() => toggleFolder(folder.id)}
+              aria-label={
+                collapsed
+                  ? `Развернуть папку «${folder.name}»`
+                  : `Свернуть папку «${folder.name}»`
+              }
+              aria-expanded={!collapsed}
+              className="grid size-6 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              <Icon
+                name={collapsed ? "ChevronRight" : "ChevronDown"}
+                className="size-3.5"
+              />
+            </button>
+          </ActionTooltip>
+          <Icon
+            name={collapsed ? "Folder" : "FolderOpen"}
+            className="size-3.5 shrink-0 text-muted-foreground"
+          />
+          {renamingFolderId === folder.id ? (
+            <input
+              autoFocus
+              value={folderNameDraft}
+              maxLength={120}
+              onChange={(event) => setFolderNameDraft(event.target.value)}
+              onBlur={() => void commitRenameFolder()}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  void commitRenameFolder();
+                }
+                if (event.key === "Escape") setRenamingFolderId(null);
+              }}
+              aria-label={`Новое название папки «${folder.name}»`}
+              className="min-w-0 flex-1 rounded border border-input bg-background px-1 text-sm outline-none"
+            />
+          ) : (
+            <ActionTooltip
+              label={`Свернуть или развернуть папку «${folder.name}»; двойной клик — переименовать`}
+            >
+              <button
+                type="button"
+                onClick={() => toggleFolder(folder.id)}
+                onDoubleClick={() => {
+                  setRenamingFolderId(folder.id);
+                  setFolderNameDraft(folder.name);
+                }}
+                className="min-w-0 flex-1 cursor-pointer truncate text-left text-sm"
+                aria-label={`Папка «${folder.name}», ${folderDiagrams.length} диаграмм`}
+              >
+                {folder.name}
+              </button>
+            </ActionTooltip>
+          )}
+          <span className="text-[10px] text-muted-foreground">
+            {folderDiagrams.length + folderNotes.length}
+          </span>
+          <ActionTooltip label="Создать диаграмму в этой папке">
+            <button
+              type="button"
+              onClick={() => void createDiagram(folder.id)}
+              aria-label={`Создать диаграмму в папке «${folder.name}»`}
+              className="grid size-6 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              <Icon name="FilePlus2" className="size-3.5" />
+            </button>
+          </ActionTooltip>
+          <ActionTooltip label="Создать заметку .md в этой папке">
+            <button
+              type="button"
+              onClick={() => void createNote(folder.id)}
+              aria-label={`Создать заметку в папке «${folder.name}»`}
+              className="grid size-6 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              <Icon name="FileText" className="size-3.5" />
+            </button>
+          </ActionTooltip>
+          {depth === 0 ? (
+            <ActionTooltip label="Создать подпапку (2-й уровень)">
+              <button
+                type="button"
+                onClick={() => {
+                  setCreatingFolder(true);
+                  setNewFolderName("");
+                  setNewFolderParentId(folder.id);
+                  setCollapsedFolders((previous) => {
+                    const next = new Set(previous);
+                    next.delete(folder.id);
+                    return next;
+                  });
+                }}
+                aria-label={`Создать подпапку в «${folder.name}»`}
+                className="grid size-6 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <Icon name="FolderPlus" className="size-3.5" />
+              </button>
+            </ActionTooltip>
+          ) : null}
+          <ActionTooltip label="Переименовать папку">
+            <button
+              type="button"
+              onClick={() => {
+                setRenamingFolderId(folder.id);
+                setFolderNameDraft(folder.name);
+              }}
+              aria-label={`Переименовать папку «${folder.name}»`}
+              className="grid size-6 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              <Icon name="Pencil" className="size-3.5" />
+            </button>
+          </ActionTooltip>
+          <ActionTooltip
+            label={
+              armed
+                ? "Нажмите ещё раз: папка удалится, содержимое останется"
+                : "Удалить папку (содержимое перейдёт выше)"
+            }
+          >
+            <button
+              type="button"
+              onClick={() => requestDeleteFolder(folder.id)}
+              aria-label={
+                armed
+                  ? `Подтвердить удаление папки «${folder.name}»`
+                  : `Удалить папку «${folder.name}»`
+              }
+              className={cn(
+                "grid size-6 cursor-pointer place-items-center rounded-md",
+                armed
+                  ? "bg-destructive/10 text-destructive"
+                  : "text-muted-foreground hover:bg-destructive/10 hover:text-destructive",
+              )}
+            >
+              <Icon name={armed ? "Check" : "Trash2"} className="size-3.5" />
+            </button>
+          </ActionTooltip>
+        </div>
+
+        {creatingFolder && newFolderParentId === folder.id
+          ? renderCreateFolderInput(folder.id, "ml-6")
+          : null}
+
+        {collapsed ? null : (
+          <div className={cn("flex flex-col gap-1 pb-1", depth === 0 ? "pl-6 pr-1" : "pl-10 pr-1")}>
+            {children.length > 0 ? (
+              <ul className="flex flex-col gap-1">
+                {children.map((child) => renderFolderBlock(child, 1))}
+              </ul>
+            ) : null}
+            <ul className="flex flex-col gap-1">
+              {empty ? (
+                <li className="px-2 py-1 text-[11px] text-muted-foreground">
+                  Пусто — перетащите диаграмму или заметку сюда.
+                </li>
+              ) : (
+                <>
+                  {folderDiagrams.map(renderDiagramRow)}
+                  {folderNotes.map(renderNoteRow)}
+                </>
+              )}
+            </ul>
+          </div>
+        )}
+      </li>
+    );
+  };
+
   return (
     <div className="flex h-full min-h-0 w-full bg-background">
       <aside
@@ -1091,6 +1866,7 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
                 onClick={() => {
                   setCreatingFolder(true);
                   setNewFolderName("");
+                  setNewFolderParentId(null);
                 }}
                 aria-label="Создать папку"
                 className="grid size-7 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
@@ -1108,6 +1884,16 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
                 <Icon name="Plus" className="size-4" />
               </button>
             </ActionTooltip>
+            <ActionTooltip label="Создать заметку .md в корне списка">
+              <button
+                type="button"
+                onClick={() => void createNote(null)}
+                aria-label="Новая заметка .md"
+                className="grid size-7 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <Icon name="FileText" className="size-4" />
+              </button>
+            </ActionTooltip>
           </div>
         </div>
 
@@ -1115,201 +1901,57 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
           className="min-h-0 flex-1 overflow-auto p-2"
           onDragOver={(event) => event.preventDefault()}
           onDrop={(event) => {
-            const id = event.dataTransfer.getData("text/flow-diagram");
-            if (id !== "") void moveDiagram(id, null);
+            const diagramId = event.dataTransfer.getData("text/flow-diagram");
+            const noteId = event.dataTransfer.getData("text/flow-note");
+            if (diagramId !== "") void moveDiagram(diagramId, null);
+            else if (noteId !== "") void moveNote(noteId, null);
           }}
         >
-          {creatingFolder ? (
-            <div className="mb-2 flex items-center gap-1 rounded-md border border-primary/40 bg-card px-1.5 py-1">
-              <Icon name="Folder" className="size-3.5 text-muted-foreground" />
-              <input
-                autoFocus
-                value={newFolderName}
-                maxLength={120}
-                onChange={(event) => setNewFolderName(event.target.value)}
-                onBlur={() => void createFolder()}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    void createFolder();
-                  }
-                  if (event.key === "Escape") setCreatingFolder(false);
-                }}
-                placeholder="Название папки"
-                aria-label="Название новой папки"
-                className="min-w-0 flex-1 bg-transparent text-sm outline-none"
-              />
-            </div>
-          ) : null}
+          {creatingFolder && newFolderParentId === null
+            ? renderCreateFolderInput(null)
+            : null}
 
           <div className="mb-1 flex items-center gap-1 px-1 text-[11px] uppercase tracking-wide text-muted-foreground">
             <Icon name="Inbox" className="size-3.5" />
             Без папки
           </div>
           <ul className="flex flex-col gap-1">
-            {rootDiagrams.length === 0 ? (
+            {rootDiagrams.length + rootNotes.length === 0 ? (
               <li className="px-2 pb-2 text-xs text-muted-foreground">
-                Перетащите сюда диаграмму или создайте новую.
+                Перетащите сюда диаграмму или заметку .md, либо создайте новую.
               </li>
             ) : (
-              rootDiagrams.map(renderDiagramRow)
+              <>
+                {rootDiagrams.map(renderDiagramRow)}
+                {rootNotes.map(renderNoteRow)}
+              </>
             )}
           </ul>
 
           <ul className="mt-3 flex flex-col gap-1">
-            {folders.map((folder) => {
-              const collapsed = collapsedFolders.has(folder.id);
-              const folderDiagrams = summaries.filter(
-                (entry) => entry.folderId === folder.id,
-              );
-              const armed = pendingDeleteFolderId === folder.id;
-              return (
-                <li
-                  key={folder.id}
-                  className="rounded-lg border border-transparent hover:border-border/60"
-                  onDragOver={(event) => event.preventDefault()}
-                  onDrop={(event) => {
-                    event.stopPropagation();
-                    const id = event.dataTransfer.getData("text/flow-diagram");
-                    if (id !== "") void moveDiagram(id, folder.id);
-                  }}
-                >
-                  <div className="flex items-center gap-1 px-1 py-1">
-                    <ActionTooltip
-                      label={collapsed ? "Развернуть папку" : "Свернуть папку"}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => toggleFolder(folder.id)}
-                        aria-label={
-                          collapsed
-                            ? `Развернуть папку «${folder.name}»`
-                            : `Свернуть папку «${folder.name}»`
-                        }
-                        aria-expanded={!collapsed}
-                        className="grid size-6 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
-                      >
-                        <Icon
-                          name={collapsed ? "ChevronRight" : "ChevronDown"}
-                          className="size-3.5"
-                        />
-                      </button>
-                    </ActionTooltip>
-                    <Icon
-                      name={collapsed ? "Folder" : "FolderOpen"}
-                      className="size-3.5 shrink-0 text-muted-foreground"
-                    />
-                    {renamingFolderId === folder.id ? (
-                      <input
-                        autoFocus
-                        value={folderNameDraft}
-                        maxLength={120}
-                        onChange={(event) =>
-                          setFolderNameDraft(event.target.value)
-                        }
-                        onBlur={() => void commitRenameFolder()}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter") {
-                            event.preventDefault();
-                            void commitRenameFolder();
-                          }
-                          if (event.key === "Escape") setRenamingFolderId(null);
-                        }}
-                        aria-label={`Новое название папки «${folder.name}»`}
-                        className="min-w-0 flex-1 rounded border border-input bg-background px-1 text-sm outline-none"
-                      />
-                    ) : (
-                      <ActionTooltip
-                        label={`Свернуть или развернуть папку «${folder.name}»; двойной клик — переименовать`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => toggleFolder(folder.id)}
-                          onDoubleClick={() => {
-                            setRenamingFolderId(folder.id);
-                            setFolderNameDraft(folder.name);
-                          }}
-                          className="min-w-0 flex-1 cursor-pointer truncate text-left text-sm"
-                          aria-label={`Папка «${folder.name}», ${folderDiagrams.length} диаграмм`}
-                        >
-                          {folder.name}
-                        </button>
-                      </ActionTooltip>
-                    )}
-                    <span className="text-[10px] text-muted-foreground">
-                      {folderDiagrams.length}
-                    </span>
-                    <ActionTooltip label="Создать диаграмму в этой папке">
-                      <button
-                        type="button"
-                        onClick={() => void createDiagram(folder.id)}
-                        aria-label={`Создать диаграмму в папке «${folder.name}»`}
-                        className="grid size-6 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
-                      >
-                        <Icon name="FilePlus2" className="size-3.5" />
-                      </button>
-                    </ActionTooltip>
-                    <ActionTooltip label="Переименовать папку">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setRenamingFolderId(folder.id);
-                          setFolderNameDraft(folder.name);
-                        }}
-                        aria-label={`Переименовать папку «${folder.name}»`}
-                        className="grid size-6 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
-                      >
-                        <Icon name="Pencil" className="size-3.5" />
-                      </button>
-                    </ActionTooltip>
-                    <ActionTooltip
-                      label={
-                        armed
-                          ? "Нажмите ещё раз: папка удалится, диаграммы останутся"
-                          : "Удалить папку (диаграммы перейдут в «Без папки»)"
-                      }
-                    >
-                      <button
-                        type="button"
-                        onClick={() => requestDeleteFolder(folder.id)}
-                        aria-label={
-                          armed
-                            ? `Подтвердить удаление папки «${folder.name}»`
-                            : `Удалить папку «${folder.name}»`
-                        }
-                        className={cn(
-                          "grid size-6 cursor-pointer place-items-center rounded-md",
-                          armed
-                            ? "bg-destructive/10 text-destructive"
-                            : "text-muted-foreground hover:bg-destructive/10 hover:text-destructive",
-                        )}
-                      >
-                        <Icon
-                          name={armed ? "Check" : "Trash2"}
-                          className="size-3.5"
-                        />
-                      </button>
-                    </ActionTooltip>
-                  </div>
-
-                  {collapsed ? null : (
-                    <ul className="flex flex-col gap-1 px-1 pb-1 pl-6">
-                      {folderDiagrams.length === 0 ? (
-                        <li className="px-2 py-1 text-[11px] text-muted-foreground">
-                          Пусто — перетащите диаграмму сюда.
-                        </li>
-                      ) : (
-                        folderDiagrams.map(renderDiagramRow)
-                      )}
-                    </ul>
-                  )}
-                </li>
-              );
-            })}
+            {levelOneFolders.map((folder) => renderFolderBlock(folder, 0))}
           </ul>
         </div>
 
-        <div className="border-t border-border p-2">
+        <div className="flex flex-col gap-1.5 border-t border-border p-2">
+          <ActionTooltip
+            label={`Настроить папку хранения диаграмм и .md файлов${
+              storageState?.resolvedStorageDir
+                ? ` (сейчас: ${storageState.resolvedStorageDir})`
+                : " (сейчас: встроенная база BB)"
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => setStorageModalOpen(true)}
+              aria-label="Настройки хранения"
+              className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              <Icon name="Settings" className="size-3.5 shrink-0" />
+              <span className="min-w-0 flex-1 truncate">{storageLabel}</span>
+              <Icon name="ChevronRight" className="size-3.5 shrink-0" />
+            </button>
+          </ActionTooltip>
           <ActionTooltip label="Импортировать диаграмму из файла .flow.json">
             <Button
               type="button"
@@ -1326,6 +1968,8 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
       </aside>
 
       <section className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {activeNote === null ? (
+          <>
         <header className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2">
           <select
             value={doc?.id ?? ""}
@@ -1711,9 +2355,30 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
             {formatUpdatedAt(selectedSummary.updatedAt)}
           </div>
         )}
+          </>
+        ) : (
+          <StandaloneNoteEditor
+            note={activeNote}
+            saveStatus={noteSaveStatus}
+            onChange={updateNote}
+            onCopy={() => void copyNote()}
+            onSaveAs={() => void saveNoteAsFile()}
+            onDelete={() => void removeNote(activeNote.id)}
+            onClose={() => {
+              void (async () => {
+                const ok = await flushPendingNoteSave();
+                if (!ok) return;
+                noteLoadSeqRef.current += 1;
+                lastSavedNoteRef.current = null;
+                noteDirtyRef.current = false;
+                setActiveNote(null);
+              })();
+            }}
+          />
+        )}
       </section>
 
-      {rightPanel !== "none" && doc !== null ? (
+      {activeNote === null && rightPanel !== "none" && doc !== null ? (
         <>
           <div
             className="fixed inset-0 z-30 bg-black/30 md:hidden"
@@ -1756,9 +2421,45 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
           saveToDisk(payload, dirPath, fileName)
         }
         onBrowserDownload={(payload) => triggerBrowserDownload(payload)}
+        initialDir={storageState?.resolvedDefaultExportDir}
       />
 
-      {moveEntry !== null && moveMenuAnchor !== null
+      {storageModalOpen ? (
+        <div
+          className="fixed inset-0 z-50 grid place-items-center bg-black/40 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Настройки хранения диаграмм"
+          onPointerDown={(event) => {
+            if (event.target === event.currentTarget) {
+              setStorageModalOpen(false);
+            }
+          }}
+        >
+          <div className="flex max-h-[85vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xl">
+            <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3">
+              <h2 className="text-sm font-semibold">
+                Хранение диаграмм и заметок
+              </h2>
+              <ActionTooltip label="Закрыть настройки хранения">
+                <button
+                  type="button"
+                  onClick={() => setStorageModalOpen(false)}
+                  aria-label="Закрыть"
+                  className="grid size-8 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  <Icon name="X" className="size-4" />
+                </button>
+              </ActionTooltip>
+            </div>
+            <div className="min-h-0 overflow-auto p-4">
+              <StorageSettingsForm onSaved={setStorageState} />
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {moveTarget !== null && moveMenuFor !== null && moveMenuAnchor !== null
         ? createPortal(
             <>
               <div
@@ -1768,7 +2469,7 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
               />
               <div
                 role="menu"
-                aria-label={`Папка для «${moveEntry.title}»`}
+                aria-label={`Папка для «${moveTargetTitle}»`}
                 style={{
                   position: "fixed",
                   top: moveMenuAnchor.top,
@@ -1782,35 +2483,74 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
                   <button
                     type="button"
                     role="menuitem"
-                    onClick={() => void moveDiagram(moveEntry.id, null)}
+                    onClick={() => {
+                      if (moveMenuFor.kind === "note") {
+                        void moveNote(moveMenuFor.id, null);
+                      } else {
+                        void moveDiagram(moveMenuFor.id, null);
+                      }
+                    }}
                     className={cn(
                       "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-muted",
-                      moveEntry.folderId === null && "font-medium text-primary",
+                      moveTarget.folderId === null && "font-medium text-primary",
                     )}
                   >
                     <Icon name="FolderMinus" className="size-3.5" />
                     Без папки
                   </button>
                 </ActionTooltip>
-                {folders.map((folder) => (
-                  <ActionTooltip
-                    key={folder.id}
-                    label={`Переместить в папку «${folder.name}»`}
-                  >
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => void moveDiagram(moveEntry.id, folder.id)}
-                      className={cn(
-                        "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-muted",
-                        moveEntry.folderId === folder.id &&
-                          "font-medium text-primary",
-                      )}
+                {levelOneFolders.map((folder) => (
+                  <div key={folder.id}>
+                    <ActionTooltip
+                      label={`Переместить в папку «${folder.name}»`}
                     >
-                      <Icon name="Folder" className="size-3.5" />
-                      <span className="truncate">{folder.name}</span>
-                    </button>
-                  </ActionTooltip>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          if (moveMenuFor.kind === "note") {
+                            void moveNote(moveMenuFor.id, folder.id);
+                          } else {
+                            void moveDiagram(moveMenuFor.id, folder.id);
+                          }
+                        }}
+                        className={cn(
+                          "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-muted",
+                          moveTarget.folderId === folder.id &&
+                            "font-medium text-primary",
+                        )}
+                      >
+                        <Icon name="Folder" className="size-3.5" />
+                        <span className="truncate">{folder.name}</span>
+                      </button>
+                    </ActionTooltip>
+                    {childFolders(folder.id).map((child) => (
+                      <ActionTooltip
+                        key={child.id}
+                        label={`Переместить в подпапку «${child.name}»`}
+                      >
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            if (moveMenuFor.kind === "note") {
+                              void moveNote(moveMenuFor.id, child.id);
+                            } else {
+                              void moveDiagram(moveMenuFor.id, child.id);
+                            }
+                          }}
+                          className={cn(
+                            "flex w-full cursor-pointer items-center gap-2 rounded-md py-1.5 pl-7 pr-2 text-left text-sm hover:bg-muted",
+                            moveTarget.folderId === child.id &&
+                              "font-medium text-primary",
+                          )}
+                        >
+                          <Icon name="Folder" className="size-3 text-muted-foreground" />
+                          <span className="truncate">{child.name}</span>
+                        </button>
+                      </ActionTooltip>
+                    ))}
+                  </div>
                 ))}
               </div>
             </>,
@@ -1826,6 +2566,13 @@ export default definePluginApp((app) => {
   app.experimental_icons.register({
     name: "flow-diagrams/logo",
     component: FlowDiagramsLogo,
+  });
+  app.slots.settingsSection({
+    id: "storage",
+    title: "Хранение диаграмм и заметок",
+    description:
+      "Папка на диске или встроенная база BB, перенос данных, папка экспорта по умолчанию.",
+    component: StorageSettingsSection,
   });
   app.slots.navPanel({
     id: "diagrams",

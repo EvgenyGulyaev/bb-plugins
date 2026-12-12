@@ -1,0 +1,298 @@
+import { useEffect, useRef, useState } from "react";
+import { Icon } from "@/components/ui/icon";
+import { cn } from "@/lib/utils";
+import {
+  prefixMarkdownLines,
+  toggleMarkdownCheckbox,
+} from "../markdown.ts";
+import type { NoteDocument } from "../types.ts";
+import { MarkdownView } from "./MarkdownView.tsx";
+import { ActionTooltip } from "./Tooltip.tsx";
+
+export type NoteView = "edit" | "preview" | "split";
+export type NoteSaveStatus = "idle" | "saving" | "saved" | "error";
+
+const FORMATS = [
+  { kind: "heading", label: "H2", tooltip: "Заголовок второго уровня" },
+  { kind: "bold", label: "B", tooltip: "Жирный текст (**текст**)" },
+  { kind: "list", label: "•", tooltip: "Маркированный список" },
+  { kind: "checklist", label: "☑", tooltip: "Чек-лист с кликабельными пунктами" },
+  { kind: "code", label: "</>", tooltip: "Блок кода" },
+] as const;
+
+type FormatKind = (typeof FORMATS)[number]["kind"];
+
+export interface StandaloneNoteEditorProps {
+  note: NoteDocument;
+  saveStatus: NoteSaveStatus;
+  onChange: (patch: Partial<Pick<NoteDocument, "title" | "content">>) => void;
+  onCopy: () => void;
+  onSaveAs: () => void;
+  onDelete: () => void;
+  onClose: () => void;
+}
+
+/** Full-width Markdown workspace for a standalone `.md` note. */
+export function StandaloneNoteEditor({
+  note,
+  saveStatus,
+  onChange,
+  onCopy,
+  onSaveAs,
+  onDelete,
+  onClose,
+}: StandaloneNoteEditorProps) {
+  const [view, setView] = useState<NoteView>("edit");
+  const [deleteArmed, setDeleteArmed] = useState(false);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    setDeleteArmed(false);
+  }, [note.id]);
+
+  const applyFormat = (kind: FormatKind) => {
+    const textarea = textareaRef.current;
+    if (textarea === null) return;
+    const value = note.content;
+    const start = textarea.selectionStart ?? value.length;
+    const end = textarea.selectionEnd ?? start;
+    const selected = value.slice(start, end);
+    let next = value;
+    let caret = end;
+    if (kind === "heading") {
+      const result = prefixMarkdownLines(value, start, end, "## ");
+      next = result.next;
+      caret = result.caret;
+    } else if (kind === "list" || kind === "checklist") {
+      const result = prefixMarkdownLines(
+        value,
+        start,
+        end,
+        kind === "list" ? "- " : "- [ ] ",
+      );
+      next = result.next;
+      caret = result.caret;
+    } else if (kind === "bold") {
+      const body = selected === "" ? "текст" : selected;
+      next = `${value.slice(0, start)}**${body}**${value.slice(end)}`;
+      caret = start + body.length + 4;
+    } else {
+      next = `${value.slice(0, start)}\n\`\`\`\n${selected}\n\`\`\`\n${value.slice(end)}`;
+      caret = start + selected.length + 5;
+    }
+    next = next.slice(0, 500_000);
+    caret = Math.min(caret, next.length);
+    onChange({ content: next });
+    window.requestAnimationFrame(() => {
+      textarea.focus();
+      textarea.setSelectionRange(caret, caret);
+    });
+  };
+
+  const tabClass = (active: boolean) =>
+    cn(
+      "cursor-pointer rounded-md px-2.5 py-1 text-xs transition-colors",
+      active
+        ? "bg-muted font-medium text-foreground"
+        : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+    );
+
+  const editor = (
+    <textarea
+      ref={textareaRef}
+      value={note.content}
+      maxLength={500_000}
+      onChange={(event) => onChange({ content: event.target.value })}
+      spellCheck={false}
+      aria-label="Текст заметки Markdown"
+      className="h-full min-h-48 w-full resize-none rounded-lg border border-border bg-background p-3 font-mono text-[12px] leading-relaxed text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
+    />
+  );
+
+  const preview = (
+    <div className="h-full min-h-48 overflow-auto rounded-lg border border-border bg-card p-3">
+      <MarkdownView
+        source={note.content}
+        onToggleCheckbox={(lineIndex) =>
+          onChange({ content: toggleMarkdownCheckbox(note.content, lineIndex) })
+        }
+      />
+    </div>
+  );
+
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <header className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2">
+        <Icon name="FileText" className="size-4 shrink-0 text-muted-foreground" />
+        <input
+          value={note.title}
+          maxLength={200}
+          onChange={(event) => onChange({ title: event.target.value })}
+          onBlur={() => {
+            if (note.title.trim() === "") onChange({ title: "Без названия" });
+          }}
+          aria-label="Название заметки"
+          className="min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-2 py-1 text-sm font-medium outline-none hover:border-border focus-visible:border-input focus-visible:ring-1 focus-visible:ring-ring"
+        />
+        <span className="rounded-full border border-border px-2 py-0.5 text-[11px] text-muted-foreground">
+          .md
+        </span>
+        <span
+          className={cn(
+            "hidden items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] sm:inline-flex",
+            saveStatus === "error"
+              ? "border-destructive/40 text-destructive"
+              : "border-border text-muted-foreground",
+          )}
+        >
+          <Icon
+            name={
+              saveStatus === "saving"
+                ? "LoaderCircle"
+                : saveStatus === "error"
+                  ? "TriangleAlert"
+                  : "CloudCheck"
+            }
+            className={cn("size-3.5", saveStatus === "saving" && "animate-spin")}
+          />
+          {saveStatus === "saving"
+            ? "Сохранение…"
+            : saveStatus === "error"
+              ? "Ошибка"
+              : saveStatus === "saved"
+                ? "Сохранено"
+                : "Автосохранение"}
+        </span>
+        <ActionTooltip label="Скопировать Markdown в буфер обмена">
+          <button
+            type="button"
+            onClick={onCopy}
+            aria-label="Копировать заметку"
+            className="grid size-8 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+          >
+            <Icon name="Copy" className="size-4" />
+          </button>
+        </ActionTooltip>
+        <ActionTooltip label="Сохранить заметку как .md на диск">
+          <button
+            type="button"
+            onClick={onSaveAs}
+            aria-label="Сохранить .md"
+            className="grid size-8 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+          >
+            <Icon name="Download" className="size-4" />
+          </button>
+        </ActionTooltip>
+        <ActionTooltip
+          label={
+            deleteArmed
+              ? "Нажмите ещё раз, чтобы удалить заметку"
+              : "Удалить заметку"
+          }
+        >
+          <button
+            type="button"
+            onClick={() => {
+              if (deleteArmed) {
+                onDelete();
+                return;
+              }
+              setDeleteArmed(true);
+            }}
+            aria-label={
+              deleteArmed ? "Подтвердить удаление заметки" : "Удалить заметку"
+            }
+            className={cn(
+              "grid size-8 cursor-pointer place-items-center rounded-md",
+              deleteArmed
+                ? "bg-destructive/10 text-destructive"
+                : "text-muted-foreground hover:bg-destructive/10 hover:text-destructive",
+            )}
+          >
+            <Icon name={deleteArmed ? "Check" : "Trash2"} className="size-4" />
+          </button>
+        </ActionTooltip>
+        <ActionTooltip label="Вернуться к диаграмме">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Закрыть заметку"
+            className="grid size-8 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+          >
+            <Icon name="X" className="size-4" />
+          </button>
+        </ActionTooltip>
+      </header>
+
+      <div className="flex flex-wrap items-center gap-1 border-b border-border px-3 py-1.5">
+        <ActionTooltip label="Редактировать Markdown">
+          <button
+            type="button"
+            onClick={() => setView("edit")}
+            aria-pressed={view === "edit"}
+            className={tabClass(view === "edit")}
+          >
+            Правка
+          </button>
+        </ActionTooltip>
+        <ActionTooltip label="Просмотр с кликабельными чек-листами">
+          <button
+            type="button"
+            onClick={() => setView("preview")}
+            aria-pressed={view === "preview"}
+            className={tabClass(view === "preview")}
+          >
+            Просмотр
+          </button>
+        </ActionTooltip>
+        <ActionTooltip label="Редактор и просмотр рядом (на широком экране)">
+          <button
+            type="button"
+            onClick={() => setView("split")}
+            aria-pressed={view === "split"}
+            className={tabClass(view === "split")}
+          >
+            <span className="inline-flex items-center gap-1">
+              <Icon name="Columns2" className="size-3.5" />
+              Раздельно
+            </span>
+          </button>
+        </ActionTooltip>
+        {view === "preview" ? null : (
+          <>
+        <span className="mx-0.5 h-5 w-px bg-border" />
+        {FORMATS.map((entry) => (
+          <ActionTooltip key={entry.kind} label={entry.tooltip}>
+            <button
+              type="button"
+              onClick={() => applyFormat(entry.kind)}
+              aria-label={entry.tooltip}
+              className="grid size-7 cursor-pointer place-items-center rounded-md text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              {entry.label}
+            </button>
+          </ActionTooltip>
+        ))}
+          </>
+        )}
+        <span className="flex-1" />
+        <span className="text-[11px] text-muted-foreground">
+          {note.content.length.toLocaleString("ru")} символов
+        </span>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-auto p-3">
+        {view === "edit" ? (
+          <div className="h-full">{editor}</div>
+        ) : view === "preview" ? (
+          <div className="h-full">{preview}</div>
+        ) : (
+          <div className="grid h-full gap-3 md:grid-cols-2">
+            {editor}
+            {preview}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

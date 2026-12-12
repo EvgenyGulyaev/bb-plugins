@@ -47,11 +47,34 @@ export const diagramEdgeSchema = z
   })
   .strict();
 
+export const MAX_FOLDER_DEPTH = 2;
+
 export const diagramFolderSchema = z
   .object({
     id: z.string().min(1).max(80),
     name: z.string().trim().min(1).max(120),
+    parentId: z.string().min(1).max(80).nullable().optional().default(null),
     createdAt: z.number().int().nonnegative(),
+    updatedAt: z.number().int().nonnegative(),
+  })
+  .strict();
+
+export const noteDocumentSchema = z
+  .object({
+    id: z.string().min(1).max(160),
+    title: z.string().min(1).max(200),
+    content: z.string().max(500_000),
+    folderId: z.string().min(1).max(80).nullable().optional().default(null),
+    createdAt: z.number().int().nonnegative(),
+    updatedAt: z.number().int().nonnegative(),
+  })
+  .strict();
+
+export const noteSummarySchema = z
+  .object({
+    id: z.string().min(1).max(160),
+    title: z.string().min(1).max(200),
+    folderId: z.string().min(1).max(80).nullable().optional().default(null),
     updatedAt: z.number().int().nonnegative(),
   })
   .strict();
@@ -101,7 +124,18 @@ export type DiagramNode = z.infer<typeof diagramNodeSchema>;
 export type DiagramEdge = z.infer<typeof diagramEdgeSchema>;
 export type DiagramDocument = z.infer<typeof diagramDocumentSchema>;
 export type DiagramSummary = z.infer<typeof diagramSummarySchema>;
+export type NoteDocument = z.infer<typeof noteDocumentSchema>;
+export type NoteSummary = z.infer<typeof noteSummarySchema>;
 export type DiagramFolder = z.infer<typeof diagramFolderSchema>;
+
+export function summarizeNote(note: NoteDocument): NoteSummary {
+  return {
+    id: note.id,
+    title: note.title,
+    folderId: note.folderId ?? null,
+    updatedAt: note.updatedAt,
+  };
+}
 
 export function summarizeDiagram(doc: DiagramDocument): DiagramSummary {
   return {

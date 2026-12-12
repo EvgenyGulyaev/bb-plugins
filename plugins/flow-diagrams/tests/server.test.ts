@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
@@ -9,6 +9,7 @@ import type {
   DiagramDocument,
   DiagramFolder,
   DiagramSummary,
+  NoteDocument,
 } from "../src/types.ts";
 
 type Host = ReturnType<typeof createFakePluginHost>;
@@ -16,8 +17,11 @@ type Host = ReturnType<typeof createFakePluginHost>;
 const hosts: Host[] = [];
 const tempDirs: string[] = [];
 
-async function setup(): Promise<Host> {
-  const host = createFakePluginHost({ pluginId: "flow-diagrams" });
+async function setup(settings?: Record<string, string>): Promise<Host> {
+  const host = createFakePluginHost({
+    pluginId: "flow-diagrams",
+    settings,
+  });
   hosts.push(host);
   await plugin(host.bb);
   return host;
@@ -94,7 +98,7 @@ describe("diagram storage RPC", () => {
         "diagrams_list",
         null,
       ),
-    ).toEqual({ diagrams: [], folders: [] });
+    ).toEqual({ diagrams: [], notes: [], folders: [] });
     await expect(
       callRpc(host, "diagrams_get", { id: "diag_test" }),
     ).rejects.toThrow(/не найдена/u);
@@ -311,6 +315,7 @@ describe("folder RPC", () => {
 
     const after = await callRpc<{
       diagrams: DiagramSummary[];
+      notes: unknown[];
       folders: DiagramFolder[];
     }>(host, "diagrams_list", null);
     expect(after.folders).toEqual([]);
@@ -333,5 +338,299 @@ describe("folder RPC", () => {
         "folder-deleted",
       ]),
     );
+  });
+});
+
+function noteDocument(
+  id: string,
+  title: string,
+  folderId: string | null = null,
+): NoteDocument {
+  return {
+    id,
+    title,
+    content: `# ${title}\n`,
+    folderId,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+}
+
+describe("standalone note RPC", () => {
+  it("creates, lists, moves and deletes a note", async () => {
+    const host = await setup();
+    const folder = await callRpc<{ folder: DiagramFolder }>(
+      host,
+      "folders_create",
+      { name: "Работа" },
+    );
+    const saved = await callRpc<{ note: NoteDocument }>(host, "notes_save", {
+      note: noteDocument("note_1", "Идеи"),
+    });
+    expect(saved.note.title).toBe("Идеи");
+
+    const listed = await callRpc<{
+      notes: Array<{ id: string }>;
+    }>(host, "diagrams_list", null);
+    expect(listed.notes.map((entry) => entry.id)).toEqual(["note_1"]);
+
+    const moved = await callRpc<{ note: NoteDocument }>(
+      host,
+      "notes_move_folder",
+      { id: "note_1", folderId: folder.folder.id },
+    );
+    expect(moved.note.folderId).toBe(folder.folder.id);
+
+    expect(
+      await callRpc<{ removed: boolean }>(host, "notes_delete", {
+        id: "note_1",
+      }),
+    ).toEqual({ removed: true });
+    await expect(
+      callRpc(host, "notes_get", { id: "note_1" }),
+    ).rejects.toThrow(/не найдена/u);
+  });
+
+  it("supports two-level folders and rejects a third level", async () => {
+    const host = await setup();
+    const l1 = await callRpc<{ folder: DiagramFolder }>(
+      host,
+      "folders_create",
+      { name: "L1" },
+    );
+    const l2 = await callRpc<{ folder: DiagramFolder }>(
+      host,
+      "folders_create",
+      { name: "L2", parentId: l1.folder.id },
+    );
+    expect(l2.folder.parentId).toBe(l1.folder.id);
+    await expect(
+      callRpc(host, "folders_create", {
+        name: "L3",
+        parentId: l2.folder.id,
+      }),
+    ).rejects.toThrow(/Максимум 2 уровня/u);
+  });
+});
+
+describe("storage settings RPC", () => {
+  it("migrates KV to a disk folder, then back, and broadcasts storage-changed", async () => {
+    const host = await setup();
+    const dir = await mkdtemp(path.join(tmpdir(), "flow-settings-"));
+    tempDirs.push(dir);
+
+    const folder = await callRpc<{ folder: DiagramFolder }>(
+      host,
+      "folders_create",
+      { name: "Работа" },
+    );
+    await callRpc(host, "diagrams_save", {
+      diagram: {
+        ...createDefaultDiagram("Схема", "diag_disk"),
+        notes: "# Заметки",
+        folderId: folder.folder.id,
+      },
+    });
+    await callRpc(host, "notes_save", {
+      note: noteDocument("note_disk", "Планы", folder.folder.id),
+    });
+
+    const before = await callRpc<{ mode: string }>(host, "settings_get", null);
+    expect(before.mode).toBe("kv");
+
+    const migrated = await callRpc<{
+      settings: { mode: string; resolvedStorageDir: string };
+      migratedFolders: number;
+      migratedDiagrams: number;
+      migratedNotes: number;
+    }>(host, "settings_set", {
+      storageDir: dir,
+      defaultExportDir: dir,
+      migrate: true,
+    });
+    expect(migrated.settings.mode).toBe("fs");
+    expect(migrated).toMatchObject({
+      migratedFolders: 1,
+      migratedDiagrams: 1,
+      migratedNotes: 1,
+    });
+    const files = (await readdir(dir)).sort();
+    expect(files).toContain("Работа");
+    expect(
+      await readFile(path.join(dir, "Работа", "Схема.md"), "utf8"),
+    ).toBe("# Заметки");
+
+    const listed = await callRpc<{ diagrams: unknown[]; notes: unknown[] }>(
+      host,
+      "diagrams_list",
+      null,
+    );
+    expect(listed.diagrams).toHaveLength(1);
+    expect(listed.notes).toHaveLength(1);
+
+    const back = await callRpc<{
+      settings: { mode: string };
+      migratedDiagrams: number;
+    }>(host, "settings_set", {
+      storageDir: "",
+      defaultExportDir: "",
+      migrate: true,
+    });
+    expect(back.settings.mode).toBe("kv");
+    // Non-destructive: the original KV rows survived the disk migration, so
+    // copying back has nothing new to add.
+    expect(back.migratedDiagrams).toBe(0);
+    const kvList = await callRpc<{ diagrams: unknown[] }>(
+      host,
+      "diagrams_list",
+      null,
+    );
+    expect(kvList.diagrams).toHaveLength(1);
+
+    const actions = host.harness.inspection.realtimeSignals
+      .filter((signal) => signal.channel === "diagrams-changed")
+      .map((signal) => (signal.payload as { action?: string }).action);
+    expect(actions).toContain("storage-changed");
+  });
+
+  it("creates folders for the picker and rejects unsafe parents", async () => {
+    const host = await setup();
+    const dir = await mkdtemp(path.join(tmpdir(), "flow-create-"));
+    tempDirs.push(dir);
+    const created = await callRpc<{ createdPath: string }>(
+      host,
+      "fs_create_dir",
+      { parentDir: dir, name: "bb-diagrams" },
+    );
+    expect(created.createdPath).toBe(
+      path.join(await realpath(dir), "bb-diagrams"),
+    );
+    expect((await readdir(dir)).sort()).toContain("bb-diagrams");
+
+    await expect(
+      callRpc(host, "fs_create_dir", {
+        parentDir: "relative/path",
+        name: "x",
+      }),
+    ).rejects.toThrow(/абсолют/u);
+    await expect(
+      callRpc(host, "fs_create_dir", { parentDir: "/", name: "x" }),
+    ).rejects.toThrow(/корень/u);
+    const file = path.join(dir, "file.txt");
+    await writeFile(file, "x", "utf8");
+    await expect(
+      callRpc(host, "fs_create_dir", { parentDir: file, name: "x" }),
+    ).rejects.toThrow(/не является папкой/u);
+    await expect(
+      callRpc(host, "fs_create_dir", { parentDir: path.join(dir, "nope"), name: "x" }),
+    ).rejects.toThrow(/не найдена/u);
+  });
+
+  it("rejects traversal, reserved and control-character names", async () => {
+    const host = await setup();
+    const dir = await mkdtemp(path.join(tmpdir(), "flow-invalid-"));
+    tempDirs.push(dir);
+    for (const name of [
+      "../evil",
+      "..",
+      ".",
+      ".hidden",
+      "A/B",
+      "A\\B",
+      "CON",
+      "con.txt",
+      "bad\u0000name",
+      "bad:name",
+      "trailing.",
+    ]) {
+      await expect(
+        callRpc(host, "fs_create_dir", { parentDir: dir, name }),
+      ).rejects.toThrow(/Название папки|зарезервировано/u);
+    }
+    expect(await readdir(dir)).toEqual([]);
+  });
+});
+
+describe("settings resilience", () => {
+  it("opens settings with an invalid CLI storage path and falls back to KV", async () => {
+    const host = await setup({ storageDir: "/" });
+    const state = await callRpc<{
+      mode: string;
+      storageDir: string;
+      configError: string | null;
+    }>(host, "settings_get", null);
+    expect(state.storageDir).toBe("/");
+    expect(state.mode).toBe("kv");
+    expect(state.configError).toMatch(/корень/u);
+  });
+
+  it("reports an invalid export path without blocking settings", async () => {
+    const host = await setup({ defaultExportDir: "relative" });
+    const state = await callRpc<{
+      resolvedDefaultExportDir: string;
+      configError: string | null;
+    }>(host, "settings_get", null);
+    expect(state.resolvedDefaultExportDir).toContain("/");
+    expect(state.configError).toMatch(/абсолют/u);
+  });
+
+  it("rejects a non-existing export folder", async () => {
+    const host = await setup();
+    const dir = await mkdtemp(path.join(tmpdir(), "flow-export-"));
+    tempDirs.push(dir);
+    await expect(
+      callRpc(host, "settings_set", {
+        storageDir: "",
+        defaultExportDir: path.join(dir, "missing"),
+        migrate: false,
+      }),
+    ).rejects.toThrow(/не найдена/u);
+    const ok = await callRpc<{ settings: { resolvedDefaultExportDir: string } }>(
+      host,
+      "settings_set",
+      { storageDir: "", defaultExportDir: dir, migrate: false },
+    );
+    expect(ok.settings.resolvedDefaultExportDir).toBe(path.resolve(dir));
+  });
+
+  it("publishes storage-changed exactly once", async () => {
+    const host = await setup();
+    const dir = await mkdtemp(path.join(tmpdir(), "flow-once-"));
+    tempDirs.push(dir);
+    await callRpc(host, "settings_set", {
+      storageDir: dir,
+      defaultExportDir: "",
+      migrate: false,
+    });
+    const actions = host.harness.inspection.realtimeSignals.filter(
+      (signal) =>
+        signal.channel === "diagrams-changed" &&
+        (signal.payload as { action?: string }).action === "storage-changed",
+    );
+    expect(actions).toHaveLength(1);
+  });
+});
+
+describe("folder deletion events", () => {
+  it("publishes the parent L1 as target for L2 and null for L1", async () => {
+    const host = await setup();
+    const l1 = await callRpc<{ folder: DiagramFolder }>(host, "folders_create", {
+      name: "L1",
+    });
+    const l2 = await callRpc<{ folder: DiagramFolder }>(host, "folders_create", {
+      name: "L2",
+      parentId: l1.folder.id,
+    });
+    await callRpc(host, "folders_delete", { id: l2.folder.id });
+    await callRpc(host, "folders_delete", { id: l1.folder.id });
+    const events = host.harness.inspection.realtimeSignals
+      .filter(
+        (signal) =>
+          signal.channel === "diagrams-changed" &&
+          (signal.payload as { action?: string }).action === "folder-deleted",
+      )
+      .map((signal) => signal.payload as { targetFolderId?: string | null });
+    expect(events[0]?.targetFolderId).toBe(l1.folder.id);
+    expect(events[1]?.targetFolderId).toBeNull();
   });
 });
