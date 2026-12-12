@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import plugin from "./server.ts";
-import { contract } from "./contract.ts";
+import { contract, providerUsageContract } from "./contract.ts";
 
 test("RPC returns JSON with sparse provider artwork, persists selection/order, and respects disabled providers", async () => {
   const values = new Map<string, unknown>();
@@ -297,4 +297,154 @@ test("skips provider-usage.v1 resources already aggregated by bb--provider-usage
   assert.equal(codex?.accounts.length, 1);
   assert.equal(agy?.accounts.length, 1);
   assert.deepEqual(getResourceCalls, []);
+});
+
+test("exposes Google Antigravity via provider-usage.v1 with shared cache, skips self-discovery, and respects native usage", async () => {
+  const registered: Record<string, (input: unknown, context: unknown) => Promise<unknown>> = {};
+  const discoverableOptions: unknown[] = [];
+  let hostReads = 0;
+  let host2Status: "connected" | "disconnected" = "disconnected";
+  let nativeAntigravity = false;
+  let selfDiscoveryCalled = false;
+
+  const hosts = [
+    { id: "host-1", name: "MacBook", status: "connected" as const },
+    { id: "host-2", name: "Mini", status: "disconnected" as const },
+  ];
+  const allProviders = [
+    { id: "codex", displayName: "Codex" },
+    { id: "acp-antigravity-acp", displayName: "Google Antigravity" },
+  ];
+
+  const bb = {
+    hosts: {
+      experimental_client: () => ({
+        call: async (method: string) => {
+          if (method !== "readAntigravityUsage") throw new Error(`unexpected ${method}`);
+          hostReads++;
+          return {
+            status: "ok",
+            accountEmail: null,
+            planLabel: null,
+            windows: [
+              { label: "Weekly limit", usedPercent: 14, resetsAt: "2026-12-19T00:00:00Z", group: "Gemini Models" },
+              { label: "Five-hour limit", usedPercent: 25, resetsAt: "2026-12-13T05:00:00Z", group: "Gemini Models" },
+              { label: "Five-hour limit", usedPercent: 10, resetsAt: "2026-12-13T04:00:00Z", group: "Claude and GPT models" },
+            ],
+          };
+        },
+      }),
+    },
+    storage: { kv: { get: async () => undefined, set: async () => {} } },
+    sdk: {
+      system: { config: async () => ({ primaryHostId: "host-1" }) },
+      hosts: {
+        list: async () => hosts,
+        get: async ({ hostId }: { hostId: string }) =>
+          hostId === "host-1" ? { id: "host-1", name: "MacBook", status: "connected" } : { id: "host-2", name: "Mini", status: host2Status },
+      },
+      providers: {
+        list: async (args?: { capability?: string }) => {
+          if (args?.capability === "usage") {
+            return nativeAntigravity ? allProviders : [{ id: "codex", displayName: "Codex" }];
+          }
+          return allProviders;
+        },
+      },
+      plugins: {
+        experimental_discoverRpc: async (args?: { method?: string }) => [
+          { pluginId: "usage-rings", method: "provider-usage.v1.listResources" },
+          { pluginId: "usage-rings", method: "provider-usage.v1.getResource" },
+        ].filter(entry => !args?.method || entry.method === args.method),
+        callRpc: async ({ pluginId }: { pluginId: string }) => {
+          if (pluginId === "usage-rings") {
+            selfDiscoveryCalled = true;
+            throw new Error("usage-rings must not self-call provider-usage.v1");
+          }
+          return {
+            machines: [{
+              id: "host-1",
+              displayName: "MacBook",
+              status: "connected",
+              error: null,
+              providers: [{
+                id: 'usage-rings:["host-1","acp-antigravity-acp"]',
+                providerId: "acp-antigravity-acp",
+                displayName: "Google Antigravity",
+                usage: { status: "ok", accountEmail: null, planLabel: null, windows: [{ label: "Gemini · 5h", usedPercent: 25, resetsAt: null }] },
+              }],
+            }],
+          };
+        },
+      },
+    },
+    rpc: {
+      register: (_contract: unknown, handlers: typeof registered, options?: unknown) => {
+        Object.assign(registered, handlers);
+        if (options) discoverableOptions.push(options);
+      },
+      experimental_invalidate: () => {},
+    },
+    events: { on: () => {} },
+  } as unknown as BbPluginApi;
+
+  plugin(bb);
+
+  assert.equal(discoverableOptions.some(o => (o as { experimental_discoverable?: boolean }).experimental_discoverable === true), true);
+
+  // Inventory is metadata-only and does not invoke host CLI.
+  const listed = providerUsageContract["provider-usage.v1.listResources"].output.parse(
+    await registered["provider-usage.v1.listResources"]!({}, {}),
+  );
+  assert.equal(hostReads, 0);
+  assert.deepEqual(
+    listed.resources.map(r => [r.id, r.providerId, r.scope]),
+    [
+      ['["host-1","acp-antigravity-acp"]', "acp-antigravity-acp", { kind: "host", hostId: "host-1", hostName: "MacBook" }],
+      ['["host-2","acp-antigravity-acp"]', "acp-antigravity-acp", { kind: "host", hostId: "host-2", hostName: "Mini" }],
+    ],
+  );
+
+  // getResource reads host once, formats windows, and shares cache with overview and cached getResource.
+  const first = providerUsageContract["provider-usage.v1.getResource"].output.parse(
+    await registered["provider-usage.v1.getResource"]!({ resourceId: '["host-1","acp-antigravity-acp"]', refresh: false }, {}),
+  );
+  assert.equal(hostReads, 1);
+  assert.equal(typeof first.observedAt, "number");
+  assert.equal(first.usage.status, "ok");
+  assert.deepEqual(
+    first.usage.windows.map(w => [w.label, w.usedPercent]),
+    [["Gemini · 5h", 25], ["Gemini · 7d", 14], ["Claude/GPT · 5h", 10]],
+  );
+
+  const overview = contract.overview.output.parse(await registered.overview!({ hostId: "host-1" }, {}));
+  assert.equal(hostReads, 1, "overview reuses cached Antigravity snapshot populated by getResource");
+  assert.equal(selfDiscoveryCalled, false, "overview must skip self provider-usage.v1 registration");
+  const agy = overview.providers.find(p => p.id === "acp-antigravity-acp");
+  assert.equal(agy?.accounts.length, 1);
+
+  // refresh: true bypasses cache.
+  await registered["provider-usage.v1.getResource"]!({ resourceId: '["host-1","acp-antigravity-acp"]', refresh: true }, {});
+  assert.equal(hostReads, 2);
+
+  // Disconnected host returns structured error without hitting host daemon.
+  const disconnected = providerUsageContract["provider-usage.v1.getResource"].output.parse(
+    await registered["provider-usage.v1.getResource"]!({ resourceId: '["host-2","acp-antigravity-acp"]', refresh: false }, {}),
+  );
+  assert.equal(disconnected.usage.status, "error");
+  assert.equal(disconnected.observedAt, null);
+  assert.equal(hostReads, 2);
+
+  // Unknown/malformed resourceId throws.
+  await assert.rejects(() =>
+    registered["provider-usage.v1.getResource"]!({ resourceId: "not-json", refresh: false }, {}),
+  );
+
+  // When native capability: "usage" appears for Antigravity, listResources omits duplicates.
+  nativeAntigravity = true;
+  const afterNative = providerUsageContract["provider-usage.v1.listResources"].output.parse(
+    await registered["provider-usage.v1.listResources"]!({}, {}),
+  );
+  assert.deepEqual(afterNative.resources, []);
+  host2Status = "connected";
 });

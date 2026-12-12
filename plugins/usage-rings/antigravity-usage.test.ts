@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import type { ChildProcess } from "node:child_process";
 import { test } from "node:test";
-import { isAntigravityProvider, parseAntigravityUsage, readAntigravityUsage } from "./antigravity-usage.ts";
+import { isAntigravityProvider, parseAntigravityUsage, readAntigravityUsage, toProviderUsage } from "./antigravity-usage.ts";
 import { remainingPercent, selectWindow } from "./limits.ts";
 
 const samplePayload = JSON.stringify({
@@ -122,4 +122,42 @@ test("readAntigravityUsage falls back across candidate paths and reports not_ins
     candidates: ["agy"],
   });
   assert.equal(missing.status, "not_installed");
+});
+
+test("toProviderUsage formats multi-group windows with 5h before 7d, single-group kinds, and error/auth statuses", () => {
+  const multi = toProviderUsage(parseAntigravityUsage(samplePayload));
+  assert.equal(multi.status, "ok");
+  assert.deepEqual(
+    multi.windows.map(w => [w.label, w.kind, w.model]),
+    [
+      ["Gemini · 5h", "custom", "Gemini Models"],
+      ["Gemini · 7d", "custom", "Gemini Models"],
+      ["Claude/GPT · 5h", "custom", "Claude and GPT models"],
+      ["Claude/GPT · 7d", "custom", "Claude and GPT models"],
+      ["Argon · 7d", "custom", "Gemini 4 Argon"],
+    ],
+  );
+  assert.equal(new Set(multi.windows.map(w => w.id)).size, multi.windows.length);
+
+  const single = toProviderUsage({
+    status: "ok",
+    accountEmail: null,
+    planLabel: null,
+    windows: [
+      { label: "Weekly limit", usedPercent: 12, resetsAt: null, group: "Gemini Models" },
+      { label: "Five-hour limit", usedPercent: 5, resetsAt: "2026-11-20T22:12:23Z", group: "Gemini Models" },
+    ],
+  });
+  assert.equal(single.status, "ok");
+  assert.deepEqual(
+    single.windows.map(w => [w.label, w.kind]),
+    [["Five-hour limit", "five-hour"], ["Weekly limit", "weekly"]],
+  );
+
+  assert.equal(toProviderUsage({ status: "not_installed" }).status, "not_installed");
+  assert.equal(toProviderUsage({ status: "unauthenticated" }).status, "unauthenticated");
+  assert.equal(toProviderUsage({ status: "expired" }).status, "expired");
+  const err = toProviderUsage({ status: "error", message: "boom" });
+  assert.equal(err.status, "error");
+  assert.equal(err.message, "boom");
 });
