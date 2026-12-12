@@ -231,6 +231,11 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
   );
   const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
   const [folderNameDraft, setFolderNameDraft] = useState("");
+  const [renamingRow, setRenamingRow] = useState<{
+    kind: "diagram" | "note";
+    id: string;
+  } | null>(null);
+  const [rowNameDraft, setRowNameDraft] = useState("");
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
   const [newFolderParentId, setNewFolderParentId] = useState<string | null>(
@@ -267,6 +272,10 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
   const initialSubPathRef = useRef(subPath);
   const lastLocalEditAt = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const titleEscapeRef = useRef(false);
+  const rowRenameEscapeRef = useRef(false);
+  const rowRenameBusyRef = useRef(false);
+  const rowClickTimerRef = useRef<number | null>(null);
 
   const updateSaveStatus = useCallback((status: SaveStatus) => {
     saveStatusRef.current = status;
@@ -298,6 +307,27 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
     setSelectedEdgeId(null);
     setConnectingFrom(null);
   }, []);
+
+  const cancelDeferredRowOpen = useCallback(() => {
+    if (rowClickTimerRef.current !== null) {
+      window.clearTimeout(rowClickTimerRef.current);
+      rowClickTimerRef.current = null;
+    }
+  }, []);
+
+  /** Defers a row click so a double click can start rename without opening. */
+  const deferRowOpen = useCallback(
+    (open: () => void) => {
+      cancelDeferredRowOpen();
+      rowClickTimerRef.current = window.setTimeout(() => {
+        rowClickTimerRef.current = null;
+        open();
+      }, 150);
+    },
+    [cancelDeferredRowOpen],
+  );
+
+  useEffect(() => cancelDeferredRowOpen, [cancelDeferredRowOpen]);
 
   useEffect(() => {
     if (doc === null) {
@@ -1458,40 +1488,222 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
     setMoveMenuFor({ kind, id: entryId });
   };
 
+  const beginRowRename = useCallback(
+    (kind: "diagram" | "note", id: string, title: string) => {
+      cancelDeferredRowOpen();
+      rowRenameEscapeRef.current = false;
+      setPendingDeleteId(null);
+      setPendingDeleteNoteId(null);
+      setMoveMenuFor(null);
+      setRenamingRow({ kind, id });
+      setRowNameDraft(title);
+    },
+    [cancelDeferredRowOpen],
+  );
+
+  const commitRowRename = useCallback(async () => {
+    const pending = renamingRow;
+    if (pending === null || rowRenameBusyRef.current) return;
+    const id = pending.id;
+    const title = rowNameDraft.trim();
+    const previousTitle =
+      pending.kind === "diagram"
+        ? docRef.current?.id === id
+          ? docRef.current.title
+          : (summaries.find((entry) => entry.id === id)?.title ?? "")
+        : activeNoteRef.current?.id === id
+          ? activeNoteRef.current.title
+          : (notes.find((entry) => entry.id === id)?.title ?? "");
+    if (title === "" || title === previousTitle) {
+      setRenamingRow(null);
+      return;
+    }
+
+    rowRenameBusyRef.current = true;
+    const clearIfSame = () => {
+      setRenamingRow((current) =>
+        current !== null && current.kind === pending.kind && current.id === id
+          ? null
+          : current,
+      );
+    };
+    try {
+      if (pending.kind === "diagram") {
+        if (docRef.current?.id === id) {
+          // Active diagram: mutate the open document so unsaved canvas and
+          // notes edits keep their history and autosave once.
+          mutate((current) => ({
+            ...current,
+            title,
+            updatedAt: Date.now(),
+          }));
+          setSummaries((previous) =>
+            previous.map((entry) =>
+              entry.id === id
+                ? { ...entry, title, updatedAt: Date.now() }
+                : entry,
+            ),
+          );
+        } else {
+          const loaded = await rpc.call("diagrams_get", { id });
+          if (docRef.current?.id === id) {
+            clearIfSame();
+            return;
+          }
+          const saved = await rpc.call("diagrams_save", {
+            diagram: { ...loaded.diagram, title, updatedAt: Date.now() },
+          });
+          setSummaries((previous) => [
+            summarizeDiagram(saved.diagram),
+            ...previous.filter((entry) => entry.id !== id),
+          ]);
+        }
+      } else if (activeNoteRef.current?.id === id) {
+        updateNote({ title });
+        setNotes((previous) =>
+          previous.map((entry) =>
+            entry.id === id
+              ? { ...entry, title, updatedAt: Date.now() }
+              : entry,
+          ),
+        );
+      } else {
+        const loaded = await rpc.call("notes_get", { id });
+        if (activeNoteRef.current?.id === id) {
+          clearIfSame();
+          return;
+        }
+        const saved = await rpc.call("notes_save", {
+          note: { ...loaded.note, title, updatedAt: Date.now() },
+        });
+        setNotes((previous) => [
+          summarizeNote(saved.note),
+          ...previous.filter((entry) => entry.id !== id),
+        ]);
+      }
+      clearIfSame();
+    } catch (cause) {
+      report(cause);
+    } finally {
+      rowRenameBusyRef.current = false;
+    }
+  }, [renamingRow, rowNameDraft, summaries, notes, mutate, updateNote, rpc, report]);
+
+  const cancelRowRename = useCallback(() => {
+    rowRenameEscapeRef.current = true;
+    setRenamingRow(null);
+  }, []);
+
+  const renderRowRenameInput = (
+    kind: "diagram" | "note",
+    id: string,
+    title: string,
+  ): ReactElement => (
+    <div className="rounded-lg border border-primary/40 bg-card px-2.5 py-2 pr-20">
+      <input
+        autoFocus
+        value={rowNameDraft}
+        maxLength={200}
+        onChange={(event) => setRowNameDraft(event.target.value)}
+        onBlur={() => {
+          if (rowRenameEscapeRef.current) {
+            rowRenameEscapeRef.current = false;
+            setRowNameDraft(title);
+            setRenamingRow(null);
+            return;
+          }
+          void commitRowRename();
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            event.currentTarget.blur();
+          }
+          if (event.key === "Escape") {
+            event.preventDefault();
+            cancelRowRename();
+          }
+        }}
+        aria-label={
+          kind === "diagram"
+            ? `Новое название диаграммы «${title}»`
+            : `Новое название заметки «${title}»`
+        }
+        className="w-full rounded border border-input bg-background px-1.5 py-1 text-sm font-medium outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      />
+    </div>
+  );
+
   const renderDiagramRow = (entry: DiagramSummary) => {
     const isArmed = pendingDeleteId === entry.id;
+    const isRenaming =
+      renamingRow?.kind === "diagram" && renamingRow.id === entry.id;
     return (
       <li
         key={entry.id}
         className="group relative"
-        draggable
+        draggable={!isRenaming}
         onDragStart={(event) => {
+          if (isRenaming) return;
           event.dataTransfer.setData("text/flow-diagram", entry.id);
           event.dataTransfer.effectAllowed = "move";
         }}
       >
-        <ActionTooltip label={`Открыть диаграмму «${entry.title}»`}>
-          <button
-            type="button"
-            onClick={() => void loadDiagram(entry.id, { navigate: true })}
-            aria-current={entry.id === doc?.id}
-            aria-label={`Открыть «${entry.title}»`}
-            className={cn(
-              "w-full cursor-pointer rounded-lg border px-2.5 py-2 pr-14 text-left transition-colors",
-              entry.id === doc?.id
-                ? "border-primary/40 bg-primary/10"
-                : "border-transparent hover:bg-muted",
-            )}
-          >
-            <span className="block truncate text-sm font-medium">
-              {entry.title}
-            </span>
-            <span className="mt-0.5 block text-[11px] text-muted-foreground">
-              {entry.nodeCount} блоков · {formatUpdatedAt(entry.updatedAt)}
-            </span>
-          </button>
-        </ActionTooltip>
+        {isRenaming ? (
+          renderRowRenameInput("diagram", entry.id, entry.title)
+        ) : (
+          <ActionTooltip label={`Открыть диаграмму «${entry.title}»`}>
+            <button
+              type="button"
+              onClick={(event) => {
+                if (event.detail > 1) {
+                  cancelDeferredRowOpen();
+                  return;
+                }
+                if (event.detail === 0) {
+                  cancelDeferredRowOpen();
+                  void loadDiagram(entry.id, { navigate: true });
+                  return;
+                }
+                deferRowOpen(() =>
+                  void loadDiagram(entry.id, { navigate: true }),
+                );
+              }}
+              onDoubleClick={() =>
+                beginRowRename("diagram", entry.id, entry.title)
+              }
+              aria-current={entry.id === doc?.id}
+              aria-label={`Открыть «${entry.title}»`}
+              className={cn(
+                "w-full cursor-pointer rounded-lg border px-2.5 py-2 pr-20 text-left transition-colors",
+                entry.id === doc?.id
+                  ? "border-primary/40 bg-primary/10"
+                  : "border-transparent hover:bg-muted",
+              )}
+            >
+              <span className="block truncate text-sm font-medium">
+                {entry.title}
+              </span>
+              <span className="mt-0.5 block text-[11px] text-muted-foreground">
+                {entry.nodeCount} блоков · {formatUpdatedAt(entry.updatedAt)}
+              </span>
+            </button>
+          </ActionTooltip>
+        )}
+        {isRenaming ? null : (
         <div className="absolute right-1 top-1 flex items-center">
+          <ActionTooltip label="Переименовать диаграмму">
+            <button
+              type="button"
+              onClick={() =>
+                beginRowRename("diagram", entry.id, entry.title)
+              }
+              aria-label={`Переименовать диаграмму «${entry.title}»`}
+              className="grid size-6 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              <Icon name="Pencil" className="size-3.5" />
+            </button>
+          </ActionTooltip>
           <ActionTooltip label="Переместить в другую папку">
             <button
               type="button"
@@ -1524,6 +1736,7 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
             </button>
           </ActionTooltip>
         </div>
+        )}
       </li>
     );
   };
@@ -1531,29 +1744,49 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
   const renderNoteRow = (entry: NoteSummary) => {
     const isArmed = pendingDeleteNoteId === entry.id;
     const isActive = activeNote?.id === entry.id;
+    const isRenaming =
+      renamingRow?.kind === "note" && renamingRow.id === entry.id;
     return (
       <li
         key={entry.id}
         className="group relative"
-        draggable
+        draggable={!isRenaming}
         onDragStart={(event) => {
+          if (isRenaming) return;
           event.dataTransfer.setData("text/flow-note", entry.id);
           event.dataTransfer.effectAllowed = "move";
         }}
       >
-        <ActionTooltip label={`Открыть заметку «${entry.title}»`}>
-          <button
-            type="button"
-            onClick={() => void openNote(entry.id)}
-            aria-current={isActive}
-            aria-label={`Открыть заметку «${entry.title}»`}
-            className={cn(
-              "w-full cursor-pointer rounded-lg border px-2.5 py-2 pr-14 text-left transition-colors",
-              isActive
-                ? "border-primary/40 bg-primary/10"
-                : "border-transparent hover:bg-muted",
-            )}
-          >
+        {isRenaming ? (
+          renderRowRenameInput("note", entry.id, entry.title)
+        ) : (
+          <ActionTooltip label={`Открыть заметку «${entry.title}»`}>
+            <button
+              type="button"
+              onClick={(event) => {
+                if (event.detail > 1) {
+                  cancelDeferredRowOpen();
+                  return;
+                }
+                if (event.detail === 0) {
+                  cancelDeferredRowOpen();
+                  void openNote(entry.id);
+                  return;
+                }
+                deferRowOpen(() => void openNote(entry.id));
+              }}
+              onDoubleClick={() =>
+                beginRowRename("note", entry.id, entry.title)
+              }
+              aria-current={isActive}
+              aria-label={`Открыть заметку «${entry.title}»`}
+              className={cn(
+                "w-full cursor-pointer rounded-lg border px-2.5 py-2 pr-20 text-left transition-colors",
+                isActive
+                  ? "border-primary/40 bg-primary/10"
+                  : "border-transparent hover:bg-muted",
+              )}
+            >
             <span className="flex min-w-0 items-center gap-1.5">
               <Icon
                 name="FileText"
@@ -1569,9 +1802,21 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
             <span className="mt-0.5 block text-[11px] text-muted-foreground">
               {formatUpdatedAt(entry.updatedAt)}
             </span>
-          </button>
-        </ActionTooltip>
+            </button>
+          </ActionTooltip>
+        )}
+        {isRenaming ? null : (
         <div className="absolute right-1 top-1 flex items-center">
+          <ActionTooltip label="Переименовать заметку">
+            <button
+              type="button"
+              onClick={() => beginRowRename("note", entry.id, entry.title)}
+              aria-label={`Переименовать заметку «${entry.title}»`}
+              className="grid size-6 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              <Icon name="Pencil" className="size-3.5" />
+            </button>
+          </ActionTooltip>
           <ActionTooltip label="Переместить заметку в другую папку">
             <button
               type="button"
@@ -1604,6 +1849,7 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
             </button>
           </ActionTooltip>
         </div>
+        )}
       </li>
     );
   };
@@ -1987,28 +2233,41 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
             ))}
           </select>
 
-          <input
-            value={titleDraft}
-            maxLength={200}
-            onChange={(event) => setTitleDraft(event.target.value)}
-            onBlur={() => {
-              const next = titleDraft.trim();
-              if (doc === null || next === "" || next === doc.title) {
-                setTitleDraft(doc?.title ?? "");
-                return;
-              }
-              mutate((current) => ({
-                ...current,
-                title: next,
-                updatedAt: Date.now(),
-              }));
-            }}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") event.currentTarget.blur();
-            }}
-            aria-label="Название диаграммы"
-            className="min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-2 py-1 text-sm font-medium outline-none hover:border-border focus-visible:border-input focus-visible:ring-1 focus-visible:ring-ring"
-          />
+          <ActionTooltip label="Нажмите, чтобы переименовать диаграмму (Enter — сохранить, Esc — отменить)">
+            <input
+              value={titleDraft}
+              maxLength={200}
+              onChange={(event) => setTitleDraft(event.target.value)}
+              onBlur={() => {
+                if (titleEscapeRef.current) {
+                  titleEscapeRef.current = false;
+                  setTitleDraft(doc?.title ?? "");
+                  return;
+                }
+                const next = titleDraft.trim();
+                if (doc === null || next === "" || next === doc.title) {
+                  setTitleDraft(doc?.title ?? "");
+                  return;
+                }
+                mutate((current) => ({
+                  ...current,
+                  title: next,
+                  updatedAt: Date.now(),
+                }));
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") event.currentTarget.blur();
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  titleEscapeRef.current = true;
+                  setTitleDraft(doc?.title ?? "");
+                  event.currentTarget.blur();
+                }
+              }}
+              aria-label="Название диаграммы"
+              className="min-w-0 flex-1 rounded-md border border-border/50 bg-transparent px-2 py-1 text-sm font-medium outline-none hover:border-border focus-visible:border-input focus-visible:ring-1 focus-visible:ring-ring"
+            />
+          </ActionTooltip>
 
           <span
             className={cn(

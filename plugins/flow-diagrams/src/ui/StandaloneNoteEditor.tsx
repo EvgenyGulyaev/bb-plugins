@@ -124,16 +124,21 @@ export function StandaloneNoteEditor({
     <div className="flex h-full min-h-0 flex-col">
       <header className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2">
         <Icon name="FileText" className="size-4 shrink-0 text-muted-foreground" />
-        <input
-          value={note.title}
-          maxLength={200}
-          onChange={(event) => onChange({ title: event.target.value })}
-          onBlur={() => {
-            if (note.title.trim() === "") onChange({ title: "Без названия" });
-          }}
-          aria-label="Название заметки"
-          className="min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-2 py-1 text-sm font-medium outline-none hover:border-border focus-visible:border-input focus-visible:ring-1 focus-visible:ring-ring"
-        />
+        <ActionTooltip label="Нажмите, чтобы переименовать заметку">
+          <input
+            value={note.title}
+            maxLength={200}
+            onChange={(event) => onChange({ title: event.target.value })}
+            onBlur={() => {
+              if (note.title.trim() === "") onChange({ title: "Без названия" });
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") event.currentTarget.blur();
+            }}
+            aria-label="Название заметки"
+            className="min-w-0 flex-1 rounded-md border border-border/50 bg-transparent px-2 py-1 text-sm font-medium outline-none hover:border-border focus-visible:border-input focus-visible:ring-1 focus-visible:ring-ring"
+          />
+        </ActionTooltip>
         <span className="rounded-full border border-border px-2 py-0.5 text-[11px] text-muted-foreground">
           .md
         </span>

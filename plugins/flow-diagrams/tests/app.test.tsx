@@ -1476,3 +1476,130 @@ describe("note editor stays open during background diagram reloads", () => {
     });
   });
 });
+
+describe("inline sidebar rename", () => {
+  it("renames the active diagram without losing unsaved edits", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    fireEvent.click(
+      await mounted.slot.findByRole("button", { name: "Добавить ветку" }),
+    );
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Переименовать диаграмму «Первая»"),
+    );
+    const input = await mounted.slot.findByLabelText(
+      "Новое название диаграммы «Первая»",
+    );
+    fireEvent.change(input, { target: { value: "Активная новая" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(
+      () => {
+        expect(
+          mounted.saves.some(
+            (doc) => doc.id === "diag_a" && doc.title === "Активная новая",
+          ),
+        ).toBe(true);
+      },
+      { timeout: 2_500 },
+    );
+    const saved = mounted.saves.find((doc) => doc.id === "diag_a");
+    expect(saved?.nodes.length).toBeGreaterThan(1);
+    expect(mounted.slot.getAllByText("Активная новая").length).toBeGreaterThan(0);
+  });
+
+  it("renames an inactive diagram via double-click and keeps the active one", async () => {
+    const mounted = mount();
+    fireEvent.doubleClick(
+      await mounted.slot.findByLabelText("Открыть «Вторая»"),
+    );
+    const input = await mounted.slot.findByLabelText(
+      "Новое название диаграммы «Вторая»",
+    );
+    fireEvent.change(input, { target: { value: "Фоновая" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() => {
+      expect(
+        rpcCalls(mounted.slot, "diagrams_get").some(
+          (call) => (call.input as { id?: string }).id === "diag_b",
+        ),
+      ).toBe(true);
+    });
+    await waitFor(() => {
+      expect(
+        mounted.saves.some(
+          (doc) => doc.id === "diag_b" && doc.title === "Фоновая",
+        ),
+      ).toBe(true);
+    });
+    expect(
+      (await mounted.slot.findByLabelText("Название диаграммы") as HTMLInputElement)
+        .value,
+    ).toBe("Первая");
+    expect(await mounted.slot.findByRole("button", { name: "Блок: Старт" })).toBeTruthy();
+  });
+
+  it("renames an active note from the sidebar", async () => {
+    const mounted = mount({ standaloneNotes: [NOTE] });
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+    );
+    await mounted.slot.findByLabelText("Текст заметки Markdown");
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Переименовать заметку «Идеи»"),
+    );
+    const input = await mounted.slot.findByLabelText(
+      "Новое название заметки «Идеи»",
+    );
+    fireEvent.change(input, { target: { value: "Новые планы" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    expect(
+      (await mounted.slot.findByLabelText("Название заметки") as HTMLInputElement)
+        .value,
+    ).toBe("Новые планы");
+    await waitFor(
+      () => {
+        expect(mounted.noteSaves.at(-1)?.title).toBe("Новые планы");
+      },
+      { timeout: 2_500 },
+    );
+  });
+
+  it("cancels a sidebar rename with Escape without RPC", async () => {
+    const mounted = mount({ standaloneNotes: [NOTE] });
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Переименовать заметку «Идеи»"),
+    );
+    const input = await mounted.slot.findByLabelText(
+      "Новое название заметки «Идеи»",
+    );
+    expect(
+      mounted.slot.queryByLabelText("Переименовать заметку «Идеи»"),
+    ).toBeNull();
+    expect(input.closest("li")?.getAttribute("draggable")).toBe("false");
+    fireEvent.change(input, { target: { value: "Не сохранять" } });
+    fireEvent.keyDown(input, { key: "Escape" });
+
+    expect(mounted.slot.queryByText("Не сохранять")).toBeNull();
+    expect(rpcCalls(mounted.slot, "notes_get")).toHaveLength(0);
+    expect(rpcCalls(mounted.slot, "notes_save")).toHaveLength(0);
+    expect(await mounted.slot.findByText("Идеи")).toBeTruthy();
+  });
+});
+
+describe("top title editing", () => {
+  it("reverts the diagram title on Escape without saving", async () => {
+    const mounted = mount();
+    const input = await mounted.slot.findByLabelText("Название диаграммы");
+    fireEvent.change(input, { target: { value: "Не сохранять" } });
+    fireEvent.keyDown(input, { key: "Escape" });
+
+    await waitFor(() => {
+      expect((input as HTMLInputElement).value).toBe("Первая");
+    });
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    expect(rpcCalls(mounted.slot, "diagrams_save")).toHaveLength(0);
+  });
+});
