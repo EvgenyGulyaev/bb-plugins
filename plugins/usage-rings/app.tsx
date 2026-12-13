@@ -58,7 +58,9 @@ function ProviderRing({ provider, error, hostId, resetOpen, onShowResets }: {
   const window = account?.usage?.status === "ok" ? selectWindow(account.usage.windows) : null;
   const percent = window && !error ? remainingPercent(window) : null;
   const refresh = experimental_useRpcMutation({ contract, method: "refresh" });
-  const refreshError = refresh.error ? "Не удалось обновить лимиты." : null;
+  const refreshError = refresh.error?.message ?? null;
+  const statusLineAt = account?.usage?.status === "ok" ? account.usage.statusLineObservedAt : undefined;
+  const statusLineLabel = statusLineAt ? `Снимок statusLine · ${new Date(statusLineAt).toLocaleString()}` : null;
   const resetText = percent !== null && window ? formatResetLabel(window.resetsAt) : null;
   const summaryLine = percent === null ? "Лимит недоступен" : `${window!.group ? `${window!.group} · ` : ""}${windowLabel(window!)} — осталось ${percent}%`;
   const ariaLabel = `${provider.displayName}: ${percent === null ? "лимит недоступен" : `${summaryLine}${resetText ? ` · ${resetText}` : ""}`}`;
@@ -128,6 +130,7 @@ function ProviderRing({ provider, error, hostId, resetOpen, onShowResets }: {
         <div className="usage-rings-tooltip-title">{provider.displayName}</div>
         <div className={percent === null ? "usage-rings-tooltip-meta" : "usage-rings-tooltip-value"}>{summaryLine}</div>
         {resetText && <div className="usage-rings-tooltip-meta">{resetText}</div>}
+        {statusLineLabel && <div className="usage-rings-tooltip-meta">{statusLineLabel}</div>}
       </div>,
       document.body,
     )}
@@ -139,11 +142,12 @@ function ProviderRing({ provider, error, hostId, resetOpen, onShowResets }: {
           <span className="usage-rings-spacer" />
           {provider.id === "codex" && resetTarget && <ResetButton target={resetTarget} onOpen={() => onShowResets(resetTarget)} />}
           <button type="button" className="usage-rings-action" aria-label="Обновить лимиты" disabled={refresh.isPending} onClick={async () => {
-            try { await refresh.mutate({ hostId }); } catch { /* The mutation hook exposes the error above. */ }
+            try { await refresh.mutate({ hostId, providerId: provider.id }); } catch { /* The mutation hook exposes the error above. */ }
           }}><Icon name="RotateCcw" className="usage-rings-small-icon" /></button>
           <Popover.Close className="usage-rings-action" aria-label="Закрыть"><Icon name="X" className="usage-rings-small-icon" /></Popover.Close>
         </div>
         {(error || refreshError) && <p className="usage-rings-notice" role="status">{refreshError ?? error}</p>}
+        {statusLineLabel && <p className="usage-rings-muted">{statusLineLabel}</p>}
         {provider.accounts.length === 0 && <p className="usage-rings-muted">Лимиты пока не получены.</p>}
         {provider.accounts.map(a => {
           const accountHeading = a.accountLabel ?? (a.usage?.status === "ok" ? a.usage.accountEmail : null);
