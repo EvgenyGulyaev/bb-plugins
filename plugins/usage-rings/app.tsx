@@ -24,7 +24,7 @@ function useOverview(allowStatusLineAutoRefresh = false) {
   const { threads } = experimental_useSidebarThreads({ experimental_lifecycles: ["active", "archived"] });
   const hostId = threads.find(t => t.id === threadId)?.host?.id ?? null;
   const visible = useSyncExternalStore(subscribeToVisibility, isDocumentVisible, () => false);
-  const autoRefreshStatusLine = allowStatusLineAutoRefresh && visible ? true : undefined;
+  const autoRefreshStatusLine = allowStatusLineAutoRefresh && visible;
   const query = experimental_useRpcQuery({ contract, method: "overview", input: { hostId, autoRefreshStatusLine } });
   useEffect(() => {
     const update = () => { if (isDocumentVisible()) void query.refetch(); };

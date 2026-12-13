@@ -24,7 +24,7 @@ test("archived thread keeps its own machine; home uses the primary-machine fallb
   assert.equal(resolve("current").hostId, "primary-machine");
   assert.equal(resolve("archived").hostId, "remote-machine");
   assert.equal(resolve(null).hostId, null);
-  assert.equal(resolve("current").input.autoRefreshStatusLine, undefined);
-  assert.equal(resolve("current", false, true).input.autoRefreshStatusLine, undefined);
-  assert.equal(resolve("current", true, true).input.autoRefreshStatusLine, true);
+  assert.deepEqual(resolve("current").input, { hostId: "primary-machine", autoRefreshStatusLine: false });
+  assert.deepEqual(resolve("current", false, true).input, { hostId: "primary-machine", autoRefreshStatusLine: false });
+  assert.deepEqual(resolve("current", true, true).input, { hostId: "primary-machine", autoRefreshStatusLine: true });
 });
