@@ -61,7 +61,7 @@ export function availableCredits(data: Resets, now = Date.now()) {
     .sort((a, b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity)) ?? [];
 }
 export const contract = {
-  overview: { input: hostInput, output: overviewSchema, tags: () => ["usage-rings"] },
+  overview: { input: hostInput.extend({ autoRefreshStatusLine: z.boolean().optional() }), output: overviewSchema, tags: () => ["usage-rings"] },
   savePreferences: { input: preferencesSchema, output: preferencesSchema },
   refresh: { input: hostInput.extend({ providerId: id.optional() }), output: z.null() },
   resets: { input: resetAccount, output: resetsSchema },
@@ -117,6 +117,14 @@ export const providerUsageContract = {
     input: z.object({ resourceId: z.string().min(1), refresh: z.boolean() }),
     output: z.object({
       accountKey: z.string().min(1).nullable().default(null),
+      observedAt: z.number().int().nonnegative().nullable(),
+      usage: providerUsageStatusSchema,
+    }).strict(),
+  },
+  "provider-usage.v1.getStatusLine": {
+    input: z.object({ hostId: id, refresh: z.boolean(), autoRefresh: z.boolean().optional() }).strict(),
+    output: z.object({
+      accountKey: z.null(),
       observedAt: z.number().int().nonnegative().nullable(),
       usage: providerUsageStatusSchema,
     }).strict(),

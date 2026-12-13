@@ -7,12 +7,15 @@ import { parseStatusLineQuota } from "./antigravity-statusline.ts";
 
 const settings = { define: () => ({ get: async () => ({ antigravitySource: "provider" }), onChange: () => {} }) };
 
-test("statusLine mode refreshes only on the Antigravity button, keeps one account and preserves the last good snapshot", async () => {
+test("shares the statusLine interval between rings and Provider Usage, preserves snapshots, and allows manual refresh", async t => {
   const providerId = "acp-antigravity";
   const values = new Map<string, unknown>();
   const handlers: Record<string, (input: unknown, context: unknown) => Promise<unknown>> = {};
   const nativeReads: string[][] = [];
   let source = "provider";
+  let interval = "manual";
+  let now = Date.parse("2026-12-13T21:00:00Z");
+  t.mock.method(Date, "now", () => now);
   let statusLineReads = 0;
   let current = parseStatusLineQuota({
     "gemini-5h": { remaining_fraction: 0.75, reset_time: "2026-12-19T05:00:00Z" },
@@ -21,7 +24,7 @@ test("statusLine mode refreshes only on the Antigravity button, keeps one accoun
   }, 123);
   const providers = [{ id: providerId, displayName: "Antigravity" }];
   const bb = {
-    settings: { define: () => ({ get: async () => ({ antigravitySource: source }), onChange: () => {} }) },
+    settings: { define: () => ({ get: async () => ({ antigravitySource: source, antigravityStatusLineInterval: interval }), onChange: () => {} }) },
     hosts: { experimental_client: () => ({ call: async (method: string) => {
       assert.equal(method, "readAntigravityStatusLine");
       statusLineReads++;
@@ -42,14 +45,18 @@ test("statusLine mode refreshes only on the Antigravity button, keeps one accoun
     events: { on: () => {} },
   } as unknown as BbPluginApi;
   plugin(bb);
-  const overview = async () => contract.overview.output.parse(await handlers.overview!({ hostId: null }, {}));
+  const overview = async (autoRefreshStatusLine = false) => contract.overview.output.parse(await handlers.overview!({ hostId: null, autoRefreshStatusLine }, {}));
   const refresh = (id?: string) => handlers.refresh!({ hostId: null, providerId: id }, {});
+  const statusLine = "provider-usage.v1.getStatusLine";
+  const providerUsage = async (autoRefresh: boolean) => providerUsageContract[statusLine].output.parse(
+    await handlers[statusLine]!({ hostId: "host-1", refresh: false, autoRefresh }, {}));
 
   assert.equal((await overview()).providers[0]?.accounts[0]?.id, "native");
   assert.deepEqual(nativeReads.at(-1), [providerId]);
   nativeReads.length = 0;
   source = "statusLine";
-  assert.equal((await overview()).providers[0]?.accounts[0]?.usage?.status, "error");
+  assert.equal((await overview(true)).providers[0]?.accounts[0]?.usage?.status, "error");
+  assert.equal((await providerUsage(true)).usage.status, "error");
   await refresh("codex");
   await refresh();
   assert.equal(statusLineReads, 0);
@@ -67,9 +74,25 @@ test("statusLine mode refreshes only on the Antigravity button, keeps one accoun
   current = { status: "error", message: "no quota" };
   await assert.rejects(() => refresh(providerId), /no quota/);
   assert.deepEqual((await overview()).providers[0]?.accounts[0]?.usage, accounts[0]?.usage);
+  interval = "5m";
+  assert.equal((await providerUsage(true)).observedAt, 123);
+  now += 5 * 60_000;
+  assert.equal((await providerUsage(false)).observedAt, 123);
+  assert.equal(statusLineReads, 2);
+
+  current = parseStatusLineQuota({ "gemini-5h": { remaining_fraction: 0.7 } }, now);
+  const [ring, panel] = await Promise.all([overview(true), providerUsage(true)]);
+  assert.equal(panel.observedAt, now);
+  assert.equal(ring.providers[0]?.accounts[0]?.usage?.status, "ok");
+  assert.equal(statusLineReads, 3);
+
+  interval = "15m";
+  now += 5 * 60_000;
+  await providerUsage(true);
+  assert.equal(statusLineReads, 3);
   values.set("providers", [{ id: providerId, enabled: false }]);
   await refresh(providerId);
-  assert.equal(statusLineReads, 2);
+  assert.equal(statusLineReads, 3);
 });
 
 test("RPC returns JSON with sparse provider artwork, persists selection/order, and respects disabled providers", async () => {
