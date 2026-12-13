@@ -1,10 +1,15 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { isAntigravityProvider } from "./antigravity-usage.ts";
-import { contract, hostContract, preferencesSchema, usageResponseSchema, type Overview, type Usage } from "./contract.ts";
+import { isAntigravityProvider, toProviderUsage } from "./antigravity-usage.ts";
+import {
+  contract, hostContract, preferencesSchema, providerUsageContract, providerUsageStatusSchema, usageResponseSchema,
+  type Overview, type Usage,
+} from "./contract.ts";
 import { orderedProviders, type ProviderPreference } from "./limits.ts";
 
+const PLUGIN_ID = "usage-rings";
 const ANTIGRAVITY_CACHE_TTL_MS = 60_000;
+const resourceIdTupleSchema = z.tuple([z.string().min(1), z.string().min(1)]);
 const externalResourceListSchema = z.object({ resources: z.array(z.object({
   id: z.string(), providerId: z.string(), label: z.string(),
   scope: z.object({ kind: z.enum(["shared", "host"]), hostId: z.string().optional() }),
@@ -60,22 +65,30 @@ function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 export default function plugin(bb: BbPluginApi) {
   const host = bb.hosts.experimental_client({ contract: hostContract });
   const antigravityCache = new Map<string, { fetchedAt: number; usage: Usage }>();
-  const antigravityInflight = new Map<string, Promise<Usage>>();
+  const antigravityInflight = new Map<string, Promise<{ fetchedAt: number; usage: Usage }>>();
 
-  async function readAntigravity(hostId: string, force: boolean, signal?: AbortSignal): Promise<Usage> {
+  async function readAntigravitySnapshot(
+    hostId: string,
+    force: boolean,
+    signal?: AbortSignal,
+  ): Promise<{ fetchedAt: number; usage: Usage }> {
     const cached = antigravityCache.get(hostId);
-    if (!force && cached && Date.now() - cached.fetchedAt < ANTIGRAVITY_CACHE_TTL_MS) return cached.usage;
+    if (!force && cached && Date.now() - cached.fetchedAt < ANTIGRAVITY_CACHE_TTL_MS) return cached;
     let pending = !force ? antigravityInflight.get(hostId) : undefined;
     if (!pending) {
       const request = host.call("readAntigravityUsage", {}, { hostId, timeoutMs: 30_000 })
         .then(usage => {
-          if (usage.status !== "error") antigravityCache.set(hostId, { fetchedAt: Date.now(), usage });
+          const snapshot = { fetchedAt: Date.now(), usage };
+          if (usage.status !== "error") antigravityCache.set(hostId, snapshot);
           else antigravityCache.delete(hostId);
-          return usage;
+          return snapshot;
         })
-        .catch((): Usage => {
+        .catch(() => {
           antigravityCache.delete(hostId);
-          return { status: "error", message: "Не удалось получить лимиты Google Antigravity." };
+          return {
+            fetchedAt: Date.now(),
+            usage: { status: "error", message: "Не удалось получить лимиты Google Antigravity." } as Usage,
+          };
         })
         .finally(() => {
           if (antigravityInflight.get(hostId) === request) antigravityInflight.delete(hostId);
@@ -84,6 +97,10 @@ export default function plugin(bb: BbPluginApi) {
       pending = request;
     }
     return raceAbort(pending, signal);
+  }
+
+  async function readAntigravity(hostId: string, force: boolean, signal?: AbortSignal): Promise<Usage> {
+    return (await readAntigravitySnapshot(hostId, force, signal)).usage;
   }
 
   async function readExternalUsage(
@@ -100,7 +117,9 @@ export default function plugin(bb: BbPluginApi) {
       discover({ method: "provider-usage.v1.listResources", signal }),
       discover({ method: "provider-usage.v1.getResource", signal }),
     ]);
-    const listMethods = listDiscovered.filter(method => method.method === "provider-usage.v1.listResources");
+    const listMethods = listDiscovered.filter(
+      method => method.method === "provider-usage.v1.listResources" && method.pluginId !== PLUGIN_ID,
+    );
     const getByPlugin = new Map(
       getDiscovered
         .filter(method => method.method === "provider-usage.v1.getResource")
@@ -230,6 +249,86 @@ export default function plugin(bb: BbPluginApi) {
     });
     return { providers: orderedProviders(providers, saved), preferences: saved, machineName: machine?.displayName ?? null, error };
   }
+  bb.rpc.register(
+    providerUsageContract,
+    {
+      async "provider-usage.v1.listResources"(_input, context) {
+        const listHosts = bb.sdk.hosts?.list;
+        if (typeof listHosts !== "function") return { resources: [] };
+        const signal = context.experimental_signal;
+        const hosts = await listHosts({ signal });
+        const resources = (
+          await Promise.all(
+            hosts.map(async hostEntry => {
+              const [usageRoster, allProviders] = await Promise.all([
+                bb.sdk.providers.list({ hostId: hostEntry.id, capability: "usage", signal }).catch(() => []),
+                bb.sdk.providers.list({ hostId: hostEntry.id, signal }).catch(() => []),
+              ]);
+              if (usageRoster.some(isAntigravityProvider)) return [];
+              const nativeIds = new Set(usageRoster.map(provider => provider.id));
+              return allProviders
+                .filter(provider => !nativeIds.has(provider.id) && isAntigravityProvider(provider))
+                .map(provider => ({
+                  id: JSON.stringify([hostEntry.id, provider.id]),
+                  accountKey: null,
+                  providerId: provider.id,
+                  label: provider.displayName,
+                  scope: { kind: "host" as const, hostId: hostEntry.id, hostName: hostEntry.name },
+                }));
+            }),
+          )
+        ).flat();
+        return { resources };
+      },
+      async "provider-usage.v1.getResource"({ resourceId, refresh }, context) {
+        let parsedId: [string, string];
+        try {
+          parsedId = resourceIdTupleSchema.parse(JSON.parse(resourceId));
+        } catch {
+          throw new Error("Usage resource no longer exists.");
+        }
+        const [hostId, providerId] = parsedId;
+        if (!isAntigravityProvider({ id: providerId })) {
+          throw new Error("Usage resource no longer exists.");
+        }
+        const signal = context.experimental_signal;
+        const getHost = bb.sdk.hosts?.get;
+        if (typeof getHost === "function") {
+          const hostEntry = await getHost({ hostId, signal });
+          if (hostEntry.status === "disconnected") {
+            return {
+              accountKey: null,
+              observedAt: null,
+              usage: providerUsageStatusSchema.parse({
+                status: "error",
+                plan: null,
+                accountEmail: null,
+                planLabel: null,
+                message: "Machine is disconnected.",
+              }),
+            };
+          }
+        }
+        const [usageRoster, allProviders] = await Promise.all([
+          bb.sdk.providers.list({ hostId, capability: "usage", signal }),
+          bb.sdk.providers.list({ hostId, signal }),
+        ]);
+        if (usageRoster.some(isAntigravityProvider) || !allProviders.some(provider => provider.id === providerId)) {
+          throw new Error("Usage resource no longer exists.");
+        }
+        const snapshot = await readAntigravitySnapshot(hostId, refresh, signal);
+        return {
+          accountKey: null,
+          observedAt: snapshot.usage.status === "ok" ? snapshot.fetchedAt : null,
+          usage: toProviderUsage(snapshot.usage),
+        };
+      },
+    },
+    {
+      experimental_discoverable: true,
+      experimental_description: "Host-local Google Antigravity usage read via agy CLI.",
+    },
+  );
   bb.rpc.register(contract, {
     async resets(input, context) {
       const target = await resetTarget(input, context.experimental_signal);

@@ -65,6 +65,62 @@ export const contract = {
   resets: { input: resetAccount, output: resetsSchema },
   consumeReset: { input: resetAccount.extend(consumeFields).strict(), output: resetOutcomeSchema },
 } satisfies PluginRpcContract;
+
+const providerUsagePlanSchema = z.object({
+  id: z.string().min(1),
+  multiplier: z.number().int().positive().nullable(),
+}).strict();
+const providerUsageFields = {
+  plan: providerUsagePlanSchema.nullable().default(null),
+  accountEmail: z.string().nullable(),
+  planLabel: z.string().nullable(),
+};
+export const providerUsageWindowSchema = z.object({
+  kind: z.enum(["five-hour", "daily", "weekly", "custom"]).default("custom"),
+  id: z.string().min(1),
+  label: z.string().min(1),
+  usedPercent: z.number().nonnegative(),
+  resetsAt: z.string().nullable(),
+  model: z.string().nullable().default(null),
+  cost: z.object({
+    usedUsdCents: z.number().nonnegative(),
+    limitUsdCents: z.number().positive(),
+  }).strict().nullable().default(null),
+}).strict();
+export const providerUsageStatusSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("ok"), ...providerUsageFields, windows: z.array(providerUsageWindowSchema) }).strict(),
+  z.object({ status: z.literal("not_installed"), ...providerUsageFields }).strict(),
+  z.object({ status: z.literal("unauthenticated"), ...providerUsageFields }).strict(),
+  z.object({ status: z.literal("expired"), ...providerUsageFields }).strict(),
+  z.object({ status: z.literal("error"), ...providerUsageFields, message: z.string() }).strict(),
+]);
+export const providerUsageContract = {
+  "provider-usage.v1.listResources": {
+    input: z.object({}),
+    output: z.object({
+      label: z.string().min(1).optional(),
+      resources: z.array(z.object({
+        accountKey: z.string().min(1).nullable().default(null),
+        id: z.string().min(1),
+        providerId: z.string().min(1),
+        label: z.string().min(1),
+        scope: z.discriminatedUnion("kind", [
+          z.object({ kind: z.literal("shared") }).strict(),
+          z.object({ kind: z.literal("host"), hostId: z.string().min(1), hostName: z.string().min(1) }).strict(),
+        ]),
+      }).strict()),
+    }).strict(),
+  },
+  "provider-usage.v1.getResource": {
+    input: z.object({ resourceId: z.string().min(1), refresh: z.boolean() }),
+    output: z.object({
+      accountKey: z.string().min(1).nullable().default(null),
+      observedAt: z.number().int().nonnegative().nullable(),
+      usage: providerUsageStatusSchema,
+    }).strict(),
+  },
+} satisfies PluginRpcContract;
+export type ProviderUsageStatus = z.infer<typeof providerUsageStatusSchema>;
 export type Overview = z.infer<typeof overviewSchema>;
 export type Provider = Overview["providers"][number];
 export type Account = Provider["accounts"][number];

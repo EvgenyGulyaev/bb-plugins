@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { usageSchema, type Usage } from "./contract.ts";
+import { providerUsageStatusSchema, usageSchema, type ProviderUsageStatus, type Usage } from "./contract.ts";
 
 const MAX_STDOUT_BYTES = 1024 * 1024;
 const MAX_STDERR_BYTES = 64 * 1024;
@@ -229,4 +229,95 @@ export async function readAntigravityUsage(
     return { status: "not_installed", message: "Antigravity CLI (agy) не найден на этом компьютере." };
   }
   return { status: "error", message: "Не удалось получить лимиты Google Antigravity." };
+}
+
+function classifyWindowKind(label: string): "five-hour" | "weekly" | "custom" {
+  if (/^(five[- ]?hour limit|5 hours?|5h)$/i.test(label)) return "five-hour";
+  if (/^(weekly limit|weekly|7d|week)$/i.test(label)) return "weekly";
+  return "custom";
+}
+
+function shortGroupLabel(group: string): string {
+  const trimmed = group.trim();
+  if (/^Gemini Models$/i.test(trimmed)) return "Gemini";
+  if (/^Claude and GPT models$/i.test(trimmed)) return "Claude/GPT";
+  if (/^Gemini 4 Argon$/i.test(trimmed)) return "Argon";
+  return trimmed.replace(/\s+models?$/i, "").trim() || trimmed;
+}
+
+function shortWindowLabel(label: string, kind: "five-hour" | "weekly" | "custom"): string {
+  if (kind === "five-hour") return "5h";
+  if (kind === "weekly") return "7d";
+  return label.trim() || "Limit";
+}
+
+function windowPriority(kind: "five-hour" | "weekly" | "custom"): number {
+  if (kind === "five-hour") return 0;
+  if (kind === "weekly") return 1;
+  return 2;
+}
+
+export function toProviderUsage(usage: Usage): ProviderUsageStatus {
+  if (usage.status === "ok") {
+    const groupsOrder: string[] = [];
+    const grouped = new Map<string, typeof usage.windows>();
+    for (const window of usage.windows) {
+      const key = window.group?.trim() ?? "";
+      let list = grouped.get(key);
+      if (!list) {
+        list = [];
+        grouped.set(key, list);
+        groupsOrder.push(key);
+      }
+      list.push(window);
+    }
+    const distinctNamedGroups = groupsOrder.filter(Boolean).length;
+    const ordered = groupsOrder.flatMap(key =>
+      [...(grouped.get(key) ?? [])].sort(
+        (a, b) => windowPriority(classifyWindowKind(a.label)) - windowPriority(classifyWindowKind(b.label)),
+      ),
+    );
+    const windows = ordered.map((window, index) => {
+      const baseKind = classifyWindowKind(window.label);
+      const group = window.group?.trim() || null;
+      const includeGroup = distinctNamedGroups > 1 && group !== null;
+      const label = includeGroup
+        ? `${shortGroupLabel(group)} · ${shortWindowLabel(window.label, baseKind)}`
+        : (window.label.trim() || shortWindowLabel(window.label, baseKind));
+      const kind = includeGroup ? "custom" : baseKind;
+      const usedPercent = Number.isFinite(window.usedPercent) ? Math.max(0, window.usedPercent) : 0;
+      const resetsAt = window.resetsAt?.trim() ? window.resetsAt.trim() : null;
+      return {
+        kind,
+        id: `${index}:${group ?? "default"}:${label}`,
+        label,
+        usedPercent,
+        resetsAt,
+        model: group,
+        cost: null,
+      };
+    });
+    return providerUsageStatusSchema.parse({
+      status: "ok",
+      plan: null,
+      accountEmail: usage.accountEmail ?? null,
+      planLabel: usage.planLabel ?? null,
+      windows,
+    });
+  }
+  if (usage.status === "error") {
+    return providerUsageStatusSchema.parse({
+      status: "error",
+      plan: null,
+      accountEmail: null,
+      planLabel: null,
+      message: usage.message ?? "Не удалось получить лимиты Google Antigravity.",
+    });
+  }
+  return providerUsageStatusSchema.parse({
+    status: usage.status,
+    plan: null,
+    accountEmail: null,
+    planLabel: null,
+  });
 }
