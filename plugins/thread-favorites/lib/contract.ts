@@ -1,4 +1,4 @@
-import { defineRpcContract } from "@get-bb/plugin-sdk";
+import type { PluginRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
 export const FAVORITES_TAG = "favorites";
@@ -15,7 +15,7 @@ export const favoritesStateSchema = z.object({
 export type FavoriteEntry = z.infer<typeof favoriteEntrySchema>;
 export type FavoritesState = z.infer<typeof favoritesStateSchema>;
 
-export const rpcContract = defineRpcContract({
+export const rpcContract = {
   favorites_list: {
     input: z.null(),
     output: favoritesStateSchema,
@@ -35,4 +35,4 @@ export const rpcContract = defineRpcContract({
     }).strict(),
     output: favoritesStateSchema,
   },
-});
+} satisfies PluginRpcContract;
