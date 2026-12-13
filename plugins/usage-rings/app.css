@@ -1,4 +1,19 @@
 .usage-rings-anchor { display: flex; justify-content: center; flex-shrink: 0; width: 100%; padding-bottom: 4px; }
+[data-usage-rings-status-line] { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; font-size: var(--text-2xs, 11px); color: var(--sidebar-foreground); }
+[data-usage-rings-status-line] > :is(p, strong) { grid-column: 1 / -1; color: var(--subtle-foreground, var(--muted-foreground)); }
+[data-usage-rings-status-line] > strong { margin-top: 4px; font-weight: 500; }
+[data-usage-rings-status-line] > p:last-child { margin-top: 3px; }
+.usage-rings-status-line-row { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; align-items: center; min-height: 20px; font-variant-numeric: tabular-nums; --usage-rings-fill: var(--primary); }
+.usage-rings-status-line-row > :is(:first-child, :last-child) { color: var(--subtle-foreground, var(--muted-foreground)); white-space: nowrap; }
+.usage-rings-status-line-row > :nth-child(n+3) { text-align: right; }
+.usage-rings-status-line-row > :last-child { min-width: 36px; }
+.usage-rings-status-line-row[data-tone="warning"] { --usage-rings-fill: var(--warning); }
+.usage-rings-status-line-row[data-tone="critical"] { --usage-rings-fill: var(--destructive); }
+.usage-rings-status-line-row:not([data-tone="normal"]) > :nth-child(3) { color: var(--usage-rings-fill); }
+.usage-rings-status-line-track { height: 4px; min-width: 0; overflow: hidden; border-radius: 999px; background: var(--sidebar-border); }
+.usage-rings-status-line-track > span { display: block; height: 100%; border-radius: inherit; background: var(--usage-rings-fill); }
+[data-testid="plugin-sidebar-footer-disclosure-bb--provider-usage-usage"] section:has(> [data-usage-rings-status-line])
+  > :not(:first-child, [data-usage-rings-status-line]) { display: none; }
 .usage-rings-list { display: flex; flex-direction: column; align-items: center; gap: 6px; max-height: 40dvh; overflow-y: auto; scrollbar-width: thin; padding: 3px; }
 .usage-ring-button { display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 4px; min-width: 36px; border: 0; border-radius: 7px; background: transparent; color: var(--sidebar-foreground); cursor: pointer; }
 .usage-ring-button:hover, .usage-ring-button[data-state="open"], .usage-rings-action:hover:not(:disabled) { background: var(--state-hover); }

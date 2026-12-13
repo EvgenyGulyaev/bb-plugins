@@ -9,6 +9,7 @@ import {
 import { contract, type Account, type Provider } from "./contract";
 import { formatResetLabel, groupWindows, remainingPercent, selectWindow, type UsageWindow } from "./limits";
 import { getRailTarget, mountRail, subscribeRail } from "./rail";
+import { mountProviderUsagePanel } from "./provider-usage-panel";
 import { ResetButton, ResetsDialog } from "./resets";
 import "./app.css";
 
@@ -250,6 +251,7 @@ function Settings() {
 
 export default definePluginApp(app => {
   app.contentScripts.register({ id: "rail-anchor", mount: ({ pluginId }) => mountRail(document, pluginId) });
+  app.contentScripts.register({ id: "provider-usage-statusline", mount: ({ pluginId }) => mountProviderUsagePanel(document, pluginId) });
   app.slots.experimental_appOverlay({ id: "rings", component: Rings });
   app.slots.settingsSection({ id: "providers", title: "Индикаторы лимита", component: Settings });
 });

@@ -62,6 +62,13 @@ export function availableCredits(data: Resets, now = Date.now()) {
 }
 export const contract = {
   overview: { input: hostInput.extend({ autoRefreshStatusLine: z.boolean().optional() }), output: overviewSchema, tags: () => ["usage-rings"] },
+  panelStatusLine: {
+    input: z.object({ machineName: z.string().min(1).max(512), selectedHostId: id.nullable() }).strict(),
+    output: z.object({
+      usage: usageSchema,
+      refreshError: z.string().nullable(),
+    }).nullable(),
+  },
   savePreferences: { input: preferencesSchema, output: preferencesSchema },
   refresh: { input: hostInput.extend({ providerId: id.optional() }), output: z.null() },
   resets: { input: resetAccount, output: resetsSchema },

@@ -50,8 +50,11 @@ test("shares the statusLine interval between rings and Provider Usage, preserves
   const statusLine = "provider-usage.v1.getStatusLine";
   const providerUsage = async (autoRefresh: boolean) => providerUsageContract[statusLine].output.parse(
     await handlers[statusLine]!({ hostId: "host-1", refresh: false, autoRefresh }, {}));
+  const panelStatusLine = async (machineName: string) => contract.panelStatusLine.output.parse(
+    await handlers.panelStatusLine!({ machineName, selectedHostId: null }, {}));
 
   assert.equal((await overview()).providers[0]?.accounts[0]?.id, "native");
+  assert.equal(await panelStatusLine("Mac"), null);
   assert.deepEqual(nativeReads.at(-1), [providerId]);
   nativeReads.length = 0;
   source = "statusLine";
@@ -93,6 +96,15 @@ test("shares the statusLine interval between rings and Provider Usage, preserves
   values.set("providers", [{ id: providerId, enabled: false }]);
   await refresh(providerId);
   assert.equal(statusLineReads, 3);
+
+  assert.equal(await panelStatusLine("Another Mac"), null);
+  current = parseStatusLineQuota({ "gemini-5h": { remaining_fraction: 0.6 } }, now);
+  const refreshed = await panelStatusLine("Mac");
+  assert.equal(statusLineReads, 4);
+  assert.deepEqual(refreshed, { usage: current, refreshError: null });
+  assert.equal((await providerUsage(false)).observedAt, now);
+  current = { status: "error", message: "no quota" };
+  assert.deepEqual(await panelStatusLine("Mac"), { usage: refreshed?.usage, refreshError: "no quota" });
 });
 
 test("RPC returns JSON with sparse provider artwork, persists selection/order, and respects disabled providers", async () => {
