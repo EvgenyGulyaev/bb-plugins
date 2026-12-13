@@ -11,7 +11,8 @@ const windowSchema = z.object({
   group: z.string().nullable().optional(),
 });
 export const usageSchema = z.discriminatedUnion("status", [
-  z.object({ status: z.literal("ok"), windows: z.array(windowSchema), accountEmail: z.string().nullable(), planLabel: z.string().nullable() }),
+  z.object({ status: z.literal("ok"), windows: z.array(windowSchema), accountEmail: z.string().nullable(), planLabel: z.string().nullable(),
+    statusLineObservedAt: z.number().int().positive().optional() }),
   z.object({ status: z.enum(["not_installed", "unauthenticated", "expired", "error"]), message: z.string().optional() }),
 ]);
 export type Usage = z.infer<typeof usageSchema>;
@@ -50,6 +51,7 @@ export const hostContract = {
   readResets: { input: z.object({ expectedEmail: z.string().min(1) }).strict(), output: resetsSchema },
   consumeReset: { input: z.object({ expectedEmail: z.string().min(1), ...consumeFields }).strict(), output: resetOutcomeSchema },
   readAntigravityUsage: { input: z.object({}).strict(), output: usageSchema },
+  readAntigravityStatusLine: { input: z.object({}).strict(), output: usageSchema },
 } satisfies PluginRpcContract;
 export const resetHostContract = hostContract;
 export type Resets = z.infer<typeof resetsSchema>;
@@ -61,7 +63,7 @@ export function availableCredits(data: Resets, now = Date.now()) {
 export const contract = {
   overview: { input: hostInput, output: overviewSchema, tags: () => ["usage-rings"] },
   savePreferences: { input: preferencesSchema, output: preferencesSchema },
-  refresh: { input: hostInput, output: z.null() },
+  refresh: { input: hostInput.extend({ providerId: id.optional() }), output: z.null() },
   resets: { input: resetAccount, output: resetsSchema },
   consumeReset: { input: resetAccount.extend(consumeFields).strict(), output: resetOutcomeSchema },
 } satisfies PluginRpcContract;

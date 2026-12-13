@@ -13,6 +13,7 @@
     { "name": "rail-folders", "source": "./plugins/rail-folders" },
     { "name": "browser-lease", "source": "./plugins/browser-lease" },
     { "name": "auto-continue", "source": "./plugins/auto-continue" },
-    { "name": "thread-favorites", "source": "./plugins/thread-favorites" }
+    { "name": "thread-favorites", "source": "./plugins/thread-favorites" },
+    { "name": "flow-diagrams", "source": "./plugins/flow-diagrams" }
   ]
 }

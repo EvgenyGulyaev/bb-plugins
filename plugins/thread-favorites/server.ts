@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { FAVORITES_TAG, rpcContract, type FavoritesState } from "./lib/contract.ts";
 import {
   FAVORITES_KV_KEY,
@@ -26,7 +26,7 @@ export default async function plugin(bb: BbPluginApi) {
     bb.rpc.experimental_invalidate([FAVORITES_TAG]);
   }
 
-  bb.rpc.register(rpcContract, {
+  bb.rpc.register(defineRpcContract(rpcContract), {
     favorites_list: async () => readState(),
     favorites_toggle: ({ threadId }) => serialized(async () => {
       const current = await readState();

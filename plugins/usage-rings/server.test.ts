@@ -3,6 +3,74 @@ import { test } from "node:test";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import plugin from "./server.ts";
 import { contract, providerUsageContract } from "./contract.ts";
+import { parseStatusLineQuota } from "./antigravity-statusline.ts";
+
+const settings = { define: () => ({ get: async () => ({ antigravitySource: "provider" }), onChange: () => {} }) };
+
+test("statusLine mode refreshes only on the Antigravity button, keeps one account and preserves the last good snapshot", async () => {
+  const providerId = "acp-antigravity";
+  const values = new Map<string, unknown>();
+  const handlers: Record<string, (input: unknown, context: unknown) => Promise<unknown>> = {};
+  const nativeReads: string[][] = [];
+  let source = "provider";
+  let statusLineReads = 0;
+  let current = parseStatusLineQuota({
+    "gemini-5h": { remaining_fraction: 0.75, reset_time: "2026-12-19T05:00:00Z" },
+    "gemini-weekly": { remaining_fraction: -1 },
+    "3p-weekly": { remaining_fraction: 0.2, disabled: true },
+  }, 123);
+  const providers = [{ id: providerId, displayName: "Antigravity" }];
+  const bb = {
+    settings: { define: () => ({ get: async () => ({ antigravitySource: source }), onChange: () => {} }) },
+    hosts: { experimental_client: () => ({ call: async (method: string) => {
+      assert.equal(method, "readAntigravityStatusLine");
+      statusLineReads++;
+      return current;
+    } }) },
+    storage: { kv: { get: async (key: string) => values.get(key), set: async (key: string, value: unknown) => { values.set(key, value); } } },
+    sdk: {
+      system: { config: async () => ({ primaryHostId: "host-1" }) },
+      providers: { list: async () => providers },
+      plugins: { callRpc: async ({ input }: { input: { providerIds: string[] } }) => {
+        nativeReads.push(input.providerIds);
+        return { machines: [{ id: "host-1", displayName: "Mac", status: "connected", error: null, providers: [{
+          id: "native", providerId, displayName: "Antigravity", usage: { status: "error", message: "eligibility" },
+        }] }] };
+      } },
+    },
+    rpc: { register: (_contract: unknown, methods: typeof handlers) => Object.assign(handlers, methods), experimental_invalidate: () => {} },
+    events: { on: () => {} },
+  } as unknown as BbPluginApi;
+  plugin(bb);
+  const overview = async () => contract.overview.output.parse(await handlers.overview!({ hostId: null }, {}));
+  const refresh = (id?: string) => handlers.refresh!({ hostId: null, providerId: id }, {});
+
+  assert.equal((await overview()).providers[0]?.accounts[0]?.id, "native");
+  assert.deepEqual(nativeReads.at(-1), [providerId]);
+  nativeReads.length = 0;
+  source = "statusLine";
+  assert.equal((await overview()).providers[0]?.accounts[0]?.usage?.status, "error");
+  await refresh("codex");
+  await refresh();
+  assert.equal(statusLineReads, 0);
+  assert.ok(nativeReads.every(ids => !ids.includes(providerId)));
+
+  await Promise.all([refresh(providerId), refresh(providerId)]);
+  assert.equal(statusLineReads, 1);
+  plugin(bb);
+  const [{ accounts }] = (await overview()).providers;
+  assert.equal(accounts.length, 1);
+  assert.deepEqual(accounts[0]?.usage, {
+    status: "ok", windows: [{ label: "Five-hour limit", group: "Gemini Models", usedPercent: 25, resetsAt: "2026-12-19T05:00:00Z" }],
+    accountEmail: null, planLabel: null, statusLineObservedAt: 123,
+  });
+  current = { status: "error", message: "no quota" };
+  await assert.rejects(() => refresh(providerId), /no quota/);
+  assert.deepEqual((await overview()).providers[0]?.accounts[0]?.usage, accounts[0]?.usage);
+  values.set("providers", [{ id: providerId, enabled: false }]);
+  await refresh(providerId);
+  assert.equal(statusLineReads, 2);
+});
 
 test("RPC returns JSON with sparse provider artwork, persists selection/order, and respects disabled providers", async () => {
   const values = new Map<string, unknown>();
@@ -11,6 +79,7 @@ test("RPC returns JSON with sparse provider artwork, persists selection/order, a
   let handlers: Record<string, (input: unknown, context: unknown) => Promise<unknown>>;
   const providers = [{ id: "codex", displayName: "Codex" }, { id: "claude", displayName: "Claude" }];
   const bb = {
+    settings,
     hosts: { experimental_client: () => ({ call: async (method: string, input: unknown, options: unknown) => {
       hostCalls.push({ method, input, options });
       return { accountId: "workspace-1", email: "user@example.com", availableCount: 0, credits: [], windows: [] };
@@ -63,6 +132,7 @@ test("discovers Google Antigravity, caches host usage until refresh/event, skips
     { id: "acp-antigravity-acp", displayName: "Google Antigravity", logoUrl: "/api/v1/system/providers/acp-antigravity-acp/logo" },
   ];
   const bb = {
+    settings,
     hosts: { experimental_client: () => ({ call: async (method: string) => {
       if (method === "readAntigravityUsage") {
         antigravityReads++;
@@ -149,6 +219,7 @@ test("merges provider usage resources with strict RPC discovery, deduplicates pr
     { pluginId: "command-code", method: "provider-usage.v1.getResource" },
   ];
   const bb = {
+    settings,
     hosts: { experimental_client: () => ({ call: async () => ({ accountId: "workspace-1", email: "user@example.com", availableCount: 0, credits: [], windows: [] }) }) },
     storage: { kv: { get: async (key: string) => values.get(key), set: async (key: string, value: unknown) => { values.set(key, value); } } },
     sdk: {
@@ -208,6 +279,7 @@ test("defaults Google Antigravity to disabled when agy CLI is not installed", as
   let handlers: Record<string, (input: unknown, context: unknown) => Promise<unknown>>;
   const allProviders = [{ id: "acp-antigravity-acp", displayName: "Google Antigravity" }];
   const bb = {
+    settings,
     hosts: { experimental_client: () => ({ call: async () => ({ status: "not_installed", message: "Antigravity CLI (agy) не найден." }) }) },
     storage: { kv: { get: async () => undefined, set: async () => {} } },
     sdk: {
@@ -242,6 +314,7 @@ test("skips provider-usage.v1 resources already aggregated by bb--provider-usage
     { pluginId: "provider-acp", method: "provider-usage.v1.getResource" },
   ];
   const bb = {
+    settings,
     hosts: { experimental_client: () => ({ call: async () => { throw new Error("should not call host"); } }) },
     storage: { kv: { get: async (key: string) => values.get(key), set: async (key: string, value: unknown) => { values.set(key, value); } } },
     sdk: {
@@ -317,6 +390,7 @@ test("exposes Google Antigravity via provider-usage.v1 with shared cache, skips 
   ];
 
   const bb = {
+    settings,
     hosts: {
       experimental_client: () => ({
         call: async (method: string) => {

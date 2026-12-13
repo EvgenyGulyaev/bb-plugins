@@ -2,7 +2,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { isAntigravityProvider, toProviderUsage } from "./antigravity-usage.ts";
 import {
-  contract, hostContract, preferencesSchema, providerUsageContract, providerUsageStatusSchema, usageResponseSchema,
+  contract, hostContract, preferencesSchema, providerUsageContract, providerUsageStatusSchema, usageResponseSchema, usageSchema,
   type Overview, type Usage,
 } from "./contract.ts";
 import { orderedProviders, type ProviderPreference } from "./limits.ts";
@@ -63,9 +63,42 @@ function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 }
 
 export default function plugin(bb: BbPluginApi) {
+  const settings = bb.settings.define({
+    antigravitySource: {
+      type: "select",
+      label: "Источник лимитов Antigravity",
+      description: "В режиме statusLine откройте кольцо Antigravity и нажмите «Обновить лимиты». Между обновлениями показывается последний снимок. Требуется Python 3 на macOS или Linux.",
+      options: ["provider", "statusLine"],
+      experimental_optionLabels: { provider: "Провайдер", statusLine: "statusLine · вручную" },
+      default: "provider",
+    },
+  });
+  settings.onChange(() => bb.rpc.experimental_invalidate(["usage-rings"]));
   const host = bb.hosts.experimental_client({ contract: hostContract });
   const antigravityCache = new Map<string, { fetchedAt: number; usage: Usage }>();
   const antigravityInflight = new Map<string, Promise<{ fetchedAt: number; usage: Usage }>>();
+  const statusLineInflight = new Map<string, Promise<Usage>>();
+
+  async function readStatusLine(hostId: string, refresh: boolean, signal?: AbortSignal): Promise<Usage> {
+    const key = `antigravity-statusline:${hostId}`;
+    if (!refresh) {
+      const saved = usageSchema.safeParse(await bb.storage.kv.get(key));
+      if (saved.success && saved.data.status === "ok" && saved.data.statusLineObservedAt) return saved.data;
+      return { status: "error", message: "Нажмите «Обновить лимиты», чтобы получить снимок statusLine." };
+    }
+    let pending = statusLineInflight.get(hostId);
+    if (!pending) {
+      pending = host.call("readAntigravityStatusLine", {}, { hostId, timeoutMs: 16_000 })
+        .then(async usage => {
+          if (usage.status === "ok") await bb.storage.kv.set(key, usage);
+          return usage;
+        })
+        .catch((): Usage => ({ status: "error", message: "Не удалось прочитать statusLine Antigravity CLI." }))
+        .finally(() => statusLineInflight.delete(hostId));
+      statusLineInflight.set(hostId, pending);
+    }
+    return raceAbort(pending, signal);
+  }
 
   async function readAntigravitySnapshot(
     hostId: string,
@@ -108,6 +141,7 @@ export default function plugin(bb: BbPluginApi) {
     providers: { id: string; displayName: string }[],
     saved: readonly ProviderPreference[],
     nativeAccountIds: ReadonlySet<string>,
+    skipAntigravity: boolean,
     refresh = false,
     signal?: AbortSignal,
   ): Promise<ExternalResourceEntry[]> {
@@ -137,7 +171,9 @@ export default function plugin(bb: BbPluginApi) {
       } catch {
         return [] as ExternalResourceEntry[];
       }
-      const matching = listed.resources.filter(resource => resource.scope.kind !== "host" || resource.scope.hostId === hostId);
+      const matching = listed.resources.filter(resource =>
+        (resource.scope.kind !== "host" || resource.scope.hostId === hostId)
+        && (!skipAntigravity || !isAntigravityProvider({ id: resource.providerId })));
       return Promise.all(matching.map(async (resource): Promise<ExternalResourceEntry | null> => {
         // Built-in providers (provider-codex, provider-acp, …) also expose
         // provider-usage.v1 resources that bb--provider-usage already aggregates
@@ -177,19 +213,23 @@ export default function plugin(bb: BbPluginApi) {
   async function preferences() {
     return preferencesSchema.parse(await bb.storage.kv.get("providers") ?? []);
   }
-  async function read(hostId: string | null, force = false, signal?: AbortSignal): Promise<Overview> {
+  async function read(hostId: string | null, force = false, signal?: AbortSignal, refreshProviderId?: string): Promise<Overview> {
     const selectedHost = hostId ?? (await bb.sdk.system.config()).primaryHostId;
-    const [saved, usageRoster, allProviders] = await Promise.all([
+    const [saved, usageRoster, allProviders, { antigravitySource }] = await Promise.all([
       preferences(),
       bb.sdk.providers.list(selectedHost ? { capability: "usage", hostId: selectedHost } : { capability: "usage" }),
       bb.sdk.providers.list(selectedHost ? { hostId: selectedHost } : {}),
+      settings.get(),
     ]);
+    const useStatusLine = antigravitySource === "statusLine";
     const nativeUsageIds = new Set(usageRoster.map(provider => provider.id));
     const hasNativeAntigravity = usageRoster.some(isAntigravityProvider);
     const antigravityProviders = hasNativeAntigravity
       ? []
       : allProviders.filter(provider => !nativeUsageIds.has(provider.id) && isAntigravityProvider(provider));
     const antigravityIds = new Set(antigravityProviders.map(provider => provider.id));
+    const statusLineProviders = useStatusLine ? [...usageRoster, ...antigravityProviders].filter(isAntigravityProvider) : [];
+    const statusLineIds = new Set(statusLineProviders.map(provider => provider.id));
     const input = { force: false, machineIds: selectedHost ? [selectedHost] : null, providerIds: [] as string[], maxAgeMs: 60_000 };
     const getUsage = (args: typeof input) => bb.sdk.plugins.callRpc({
       pluginId: "bb--provider-usage", method: "getUsage", input: args, outputSchema: usageResponseSchema, signal,
@@ -200,14 +240,20 @@ export default function plugin(bb: BbPluginApi) {
     try {
       const inventory = await getUsage(input);
       machine = selectedHost ? inventory.machines.find(m => m.id === selectedHost) : inventory.machines.find(m => m.status === "connected");
-      const enabledNative = usageRoster.filter(provider => saved.find(p => p.id === provider.id)?.enabled
-        ?? machine?.providers.some(p => p.providerId === provider.id && p.usage?.status !== "not_installed") ?? false);
-      const enabledAntigravity = antigravityProviders.filter(provider => saved.find(p => p.id === provider.id)?.enabled ?? true);
+      const enabledNative = usageRoster.filter(provider => !statusLineIds.has(provider.id)
+        && (saved.find(p => p.id === provider.id)?.enabled
+          ?? machine?.providers.some(p => p.providerId === provider.id && p.usage?.status !== "not_installed") ?? false));
+      const enabledAntigravity = (useStatusLine ? statusLineProviders : antigravityProviders)
+        .filter(provider => saved.find(p => p.id === provider.id)?.enabled ?? true);
       if (machine?.status === "connected") {
         const machineId = machine.id;
+        const refreshStatusLine = force && enabledAntigravity.some(p => p.id === refreshProviderId);
+        const antigravityRead = !enabledAntigravity.length ? null : useStatusLine
+          ? readStatusLine(machineId, refreshStatusLine, signal)
+          : readAntigravity(machineId, force, signal);
         const [loaded, loadedAntigravity] = await Promise.all([
           enabledNative.length ? getUsage({ ...input, machineIds: [machineId], providerIds: enabledNative.map(p => p.id), force }) : Promise.resolve(null),
-          enabledAntigravity.length ? readAntigravity(machineId, force, signal) : Promise.resolve(null),
+          antigravityRead,
         ]);
         if (loaded) machine = loaded.machines.find(m => m.id === machineId);
         antigravityUsage = loadedAntigravity;
@@ -220,7 +266,7 @@ export default function plugin(bb: BbPluginApi) {
     }
     const nativeAccountIds = new Set((machine?.providers ?? []).map(provider => provider.id));
     let external: ExternalResourceEntry[] = [];
-    try { external = await readExternalUsage(selectedHost, allProviders, saved, nativeAccountIds, force, signal); } catch { /* Native provider limits remain available. */ }
+    try { external = await readExternalUsage(selectedHost, allProviders, saved, nativeAccountIds, useStatusLine, force, signal); } catch { /* Native provider limits remain available. */ }
     const seenRosterIds = new Set([...nativeUsageIds, ...antigravityIds]);
     const externalProviders = [] as { id: string; displayName: string; logoUrl?: string | null; icon?: Overview["providers"][number]["icon"]; strings?: Overview["providers"][number]["strings"] }[];
     for (const resource of external) {
@@ -232,8 +278,7 @@ export default function plugin(bb: BbPluginApi) {
     }
     const roster = [...usageRoster, ...antigravityProviders, ...externalProviders];
     const providers = roster.map(provider => {
-      const isCustomAntigravity = antigravityIds.has(provider.id);
-      const accounts = isCustomAntigravity
+      const accounts = antigravityIds.has(provider.id) || statusLineIds.has(provider.id)
         ? (antigravityUsage ? [{ id: `${provider.id}-account`, accountLabel: null, usage: antigravityUsage }] : [])
         : [
           ...(machine?.providers.filter(p => p.providerId === provider.id) ?? []),
@@ -316,6 +361,10 @@ export default function plugin(bb: BbPluginApi) {
         if (usageRoster.some(isAntigravityProvider) || !allProviders.some(provider => provider.id === providerId)) {
           throw new Error("Usage resource no longer exists.");
         }
+        if ((await settings.get()).antigravitySource === "statusLine") {
+          const usage = await readStatusLine(hostId, false, signal);
+          return { accountKey: null, observedAt: usage.status === "ok" ? usage.statusLineObservedAt ?? null : null, usage: toProviderUsage(usage) };
+        }
         const snapshot = await readAntigravitySnapshot(hostId, refresh, signal);
         return {
           accountKey: null,
@@ -349,10 +398,14 @@ export default function plugin(bb: BbPluginApi) {
       bb.rpc.experimental_invalidate(["usage-rings"]);
       return rows;
     },
-    async refresh({ hostId }, context) {
-      const result = await read(hostId, true, context.experimental_signal);
+    async refresh({ hostId, providerId }, context) {
+      const result = await read(hostId, true, context.experimental_signal, providerId);
       bb.rpc.experimental_invalidate(["usage-rings"]);
       if (result.error) throw new Error(result.error);
+      if (providerId && isAntigravityProvider({ id: providerId }) && (await settings.get()).antigravitySource === "statusLine") {
+        const usage = result.providers.find(p => p.id === providerId)?.accounts[0]?.usage;
+        if (usage && usage.status !== "ok") throw new Error(usage.message ?? "Не удалось обновить statusLine.");
+      }
       return null;
     },
   });
