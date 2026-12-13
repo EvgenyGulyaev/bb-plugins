@@ -1,0 +1,1605 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, waitFor, within } from "@testing-library/react";
+import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
+import type { RenderedSlot } from "@get-bb/plugin-sdk/testing/app";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { createDefaultDiagram } from "../src/graph.ts";
+import {
+  type DiagramDocument,
+  type DiagramFolder,
+  type DiagramSummary,
+  type NoteDocument,
+  type NoteSummary,
+  summarizeDiagram,
+  summarizeNote,
+} from "../src/types.ts";
+
+// Modules touching @get-bb/plugin-sdk/app bind the runtime at import time, so
+// app.tsx may only be imported after loadPluginApp installed it.
+const app = await loadPluginApp(() => import("../app"));
+const panel = app.navPanels[0]!;
+
+beforeAll(() => {
+  // jsdom has no pointer capture; the canvas only needs the API to exist.
+  const element = HTMLElement.prototype as unknown as {
+    setPointerCapture?: (id: number) => void;
+    releasePointerCapture?: (id: number) => void;
+    hasPointerCapture?: (id: number) => boolean;
+  };
+  element.setPointerCapture = () => undefined;
+  element.releasePointerCapture = () => undefined;
+  element.hasPointerCapture = () => true;
+  if (typeof globalThis.PointerEvent === "undefined") {
+    class PointerEventPolyfill extends MouseEvent {
+      pointerId: number;
+      constructor(type: string, init: PointerEventInit = {}) {
+        super(type, init);
+        this.pointerId = init.pointerId ?? 1;
+      }
+    }
+    (globalThis as { PointerEvent?: unknown }).PointerEvent =
+      PointerEventPolyfill;
+  }
+});
+
+afterEach(cleanup);
+
+interface Mounted {
+  slot: RenderedSlot;
+  docs: Map<string, DiagramDocument>;
+  noteDocs: Map<string, NoteDocument>;
+  folders: DiagramFolder[];
+  saves: DiagramDocument[];
+  noteSaves: NoteDocument[];
+  savedFiles: string[];
+}
+
+function mount(
+  options: {
+    subPath?: string;
+    failSaves?: number;
+    folders?: DiagramFolder[];
+    diagramNotes?: string;
+    standaloneNotes?: NoteDocument[];
+    diagramFolderId?: string | null;
+    settingsResolvedDir?: string;
+    fsListFailPaths?: string[];
+    noteGetDelayById?: Record<string, number>;
+  } = {},
+): Mounted {
+  const first: DiagramDocument = {
+    ...createDefaultDiagram("Первая", "diag_a"),
+    notes: options.diagramNotes ?? "",
+    folderId: options.diagramFolderId ?? null,
+  };
+  const second = createDefaultDiagram("Вторая", "diag_b");
+  const docs = new Map<string, DiagramDocument>([
+    [first.id, first],
+    [second.id, second],
+  ]);
+  const folderList = [...(options.folders ?? [])];
+  const noteDocs = new Map<string, NoteDocument>(
+    (options.standaloneNotes ?? []).map((note) => [note.id, note]),
+  );
+  const saves: DiagramDocument[] = [];
+  const noteSaves: NoteDocument[] = [];
+  const savedFiles: string[] = [];
+  let failuresLeft = options.failSaves ?? 0;
+  const summaries = (): DiagramSummary[] =>
+    [...docs.values()].map(summarizeDiagram);
+  const noteSummaries = (): NoteSummary[] =>
+    [...noteDocs.values()].map(summarizeNote);
+  const folders = (): DiagramFolder[] =>
+    [...folderList].sort((a, b) =>
+      a.name.localeCompare(b.name, "ru", { sensitivity: "base" }),
+    );
+
+  const slot = renderSlot(
+    { component: panel.component },
+    { subPath: options.subPath ?? "" },
+    {
+      rpc: {
+        diagrams_list: () => ({
+          diagrams: summaries(),
+          notes: noteSummaries(),
+          folders: folders(),
+        }),
+        notes_get: async ({ id }: { id: string }) => {
+          const delay = options.noteGetDelayById?.[id];
+          if (delay !== undefined) {
+            await new Promise((resolve) => setTimeout(resolve, delay));
+          }
+          const note = noteDocs.get(id);
+          if (note === undefined) throw new Error("Заметка не найдена");
+          return { note };
+        },
+        notes_save: ({ note }: { note: NoteDocument }) => {
+          noteSaves.push(note);
+          noteDocs.set(note.id, note);
+          return { note };
+        },
+        notes_delete: ({ id }: { id: string }) => ({
+          removed: noteDocs.delete(id),
+        }),
+        notes_move_folder: ({
+          id,
+          folderId,
+        }: {
+          id: string;
+          folderId: string | null;
+        }) => {
+          const note = noteDocs.get(id);
+          if (note === undefined) throw new Error("Заметка не найдена");
+          const updated = { ...note, folderId };
+          noteDocs.set(id, updated);
+          return { note: updated };
+        },
+        settings_get: () => ({
+          storageDir: options.settingsResolvedDir ?? "",
+          resolvedStorageDir: options.settingsResolvedDir ?? "",
+          mode: options.settingsResolvedDir ? "fs" : "kv",
+          defaultExportDir: "",
+          resolvedDefaultExportDir: "/home",
+          activeDiagramCount: docs.size,
+          activeNoteCount: noteDocs.size,
+          kvDiagramCount: docs.size,
+          kvNoteCount: noteDocs.size,
+          suggestedDir: "/home/Documents/bb-diagrams",
+          configError: null,
+        }),
+        settings_set: ({
+          storageDir,
+          defaultExportDir,
+        }: {
+          storageDir: string;
+          defaultExportDir: string;
+        }) => ({
+          settings: {
+            storageDir,
+            resolvedStorageDir: storageDir,
+            mode: storageDir === "" ? "kv" : "fs",
+            defaultExportDir,
+            resolvedDefaultExportDir: defaultExportDir || "/home",
+            activeDiagramCount: docs.size,
+            activeNoteCount: noteDocs.size,
+            kvDiagramCount: docs.size,
+            kvNoteCount: noteDocs.size,
+            suggestedDir: "/home/Documents/bb-diagrams",
+            configError: null,
+          },
+          migratedFolders: 0,
+          migratedDiagrams: 0,
+          migratedNotes: 0,
+        }),
+        folders_create: ({
+          name,
+          parentId,
+        }: {
+          name: string;
+          parentId?: string | null;
+        }) => {
+          if (parentId != null) {
+            const parent = folderList.find((entry) => entry.id === parentId);
+            if (parent === undefined) throw new Error("Папка не найдена");
+            if (parent.parentId !== null) {
+              throw new Error("Максимум 2 уровня вложенности папок");
+            }
+          }
+          const folder: DiagramFolder = {
+            id: `folder_${folderList.length + 1}`,
+            name,
+            parentId: parentId ?? null,
+            createdAt: 1,
+            updatedAt: 1,
+          };
+          folderList.push(folder);
+          return { folder };
+        },
+        folders_rename: ({ id, name }: { id: string; name: string }) => {
+          const folder = folderList.find((entry) => entry.id === id);
+          if (folder === undefined) throw new Error("Папка не найдена");
+          folder.name = name;
+          return { folder };
+        },
+        folders_delete: ({ id }: { id: string }) => {
+          const existed = folderList.some((folder) => folder.id === id);
+          const remaining = folderList.filter((folder) => folder.id !== id);
+          folderList.length = 0;
+          folderList.push(...remaining);
+          for (const [docId, document] of docs) {
+            if (document.folderId === id) {
+              docs.set(docId, { ...document, folderId: null });
+            }
+          }
+          return { removed: existed };
+        },
+        diagrams_move_folder: ({
+          id,
+          folderId,
+        }: {
+          id: string;
+          folderId: string | null;
+        }) => {
+          const document = docs.get(id);
+          if (document === undefined) throw new Error("Диаграмма не найдена");
+          const updated = { ...document, folderId };
+          docs.set(id, updated);
+          return { diagram: updated };
+        },
+        diagrams_get: ({ id }: { id: string }) => {
+          const diagram = docs.get(id);
+          if (diagram === undefined) throw new Error(`нет диаграммы ${id}`);
+          return { diagram };
+        },
+        diagrams_save: ({ diagram }: { diagram: DiagramDocument }) => {
+          if (failuresLeft > 0) {
+            failuresLeft -= 1;
+            throw new Error("network down");
+          }
+          saves.push(diagram);
+          docs.set(diagram.id, diagram);
+          return { diagram };
+        },
+        diagrams_delete: ({ id }: { id: string }) => ({
+          removed: docs.delete(id),
+        }),
+        fs_list_dir: ({ path }: { path?: string }) => {
+          if (path !== undefined && options.fsListFailPaths?.includes(path)) {
+            throw new Error("Каталог не найден");
+          }
+          return {
+            currentDir: path ?? "/tmp",
+            parentDir: "/",
+            shortcuts: [],
+            directories: [],
+            files: ["existing.svg"],
+          };
+        },
+        fs_save_file: ({
+          fileName,
+        }: {
+          fileName: string;
+        }) => {
+          savedFiles.push(fileName);
+          return { savedPath: `/tmp/${fileName}`, bytes: 1 };
+        },
+      } as never,
+      pluginId: "flow-diagrams",
+    },
+  );
+  return {
+    slot,
+    docs,
+    noteDocs,
+    folders: folderList,
+    saves,
+    noteSaves,
+    savedFiles,
+  };
+}
+
+function rpcCalls(slot: RenderedSlot, method: string) {
+  return slot.inspection.rpcCalls.filter((call) => call.method === method);
+}
+
+async function selectRoot(mounted: Mounted): Promise<void> {
+  const node = await mounted.slot.findByRole("button", {
+    name: "Блок: Старт",
+  });
+  fireEvent.pointerDown(node, { button: 0, pointerId: 1 });
+  fireEvent.pointerUp(node, { button: 0, pointerId: 1 });
+}
+
+describe("+ branching UX", () => {
+  it("a rapid double-click on + never opens the parent textarea", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    const plus = await mounted.slot.findByRole("button", {
+      name: "Добавить ветку",
+    });
+
+    fireEvent.click(plus);
+    fireEvent.click(plus);
+    fireEvent.doubleClick(plus);
+
+    await waitFor(() => {
+      expect(mounted.slot.queryByLabelText("Текст блока")).toBeNull();
+    });
+    expect(mounted.slot.getAllByText("Новый блок").length).toBeGreaterThan(1);
+  });
+
+  it("shows + on hover without selecting the block", async () => {
+    const mounted = mount();
+    const node = await mounted.slot.findByRole("button", {
+      name: "Блок: Старт",
+    });
+    expect(mounted.slot.queryByRole("button", { name: "Добавить ветку" })).toBeNull();
+    fireEvent.pointerEnter(node);
+    fireEvent.pointerOver(node);
+    expect(
+      await mounted.slot.findByRole("button", { name: "Добавить ветку" }),
+    ).toBeTruthy();
+  });
+});
+
+describe("unsaved edits are flushed", () => {
+  it("saves before switching to another diagram", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    const plus = await mounted.slot.findByRole("button", {
+      name: "Добавить ветку",
+    });
+    fireEvent.click(plus);
+
+    fireEvent.click(await mounted.slot.findByLabelText("Открыть «Вторая»"));
+
+    await waitFor(() => {
+      expect(rpcCalls(mounted.slot, "diagrams_get").some(
+        (call) => (call.input as { id?: string }).id === "diag_b",
+      )).toBe(true);
+    });
+
+    const saves = rpcCalls(mounted.slot, "diagrams_save");
+    expect(saves).toHaveLength(1);
+    const savedDoc = (saves[0]?.input as { diagram: DiagramDocument }).diagram;
+    expect(savedDoc.id).toBe("diag_a");
+    expect(savedDoc.nodes.length).toBeGreaterThan(1);
+
+    const calls = mounted.slot.inspection.rpcCalls.map((call) => call.method);
+    expect(calls.indexOf("diagrams_save")).toBeLessThan(
+      calls.lastIndexOf("diagrams_get"),
+    );
+  });
+
+  it("saves before creating a new diagram", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    fireEvent.click(
+      await mounted.slot.findByRole("button", { name: "Добавить ветку" }),
+    );
+
+    const newButtons = await mounted.slot.findAllByLabelText("Новая диаграмма");
+    fireEvent.click(newButtons[newButtons.length - 1] as HTMLElement);
+
+    await waitFor(() => {
+      expect(rpcCalls(mounted.slot, "diagrams_save").length).toBeGreaterThan(1);
+    });
+    const saves = rpcCalls(mounted.slot, "diagrams_save").map(
+      (call) => (call.input as { diagram: DiagramDocument }).diagram,
+    );
+    expect(saves[0]?.id).toBe("diag_a");
+    expect(saves[0]?.nodes.length).toBeGreaterThan(1);
+    expect(saves[saves.length - 1]?.id).not.toBe("diag_a");
+  });
+});
+
+describe("realtime and local state", () => {
+  it("does not reload the open diagram while it has unsaved edits", async () => {
+    const mounted = mount();
+    await waitFor(() => {
+      expect(rpcCalls(mounted.slot, "diagrams_get")).toHaveLength(1);
+    });
+    await selectRoot(mounted);
+    fireEvent.click(
+      await mounted.slot.findByRole("button", { name: "Добавить ветку" }),
+    );
+
+    const getsBefore = rpcCalls(mounted.slot, "diagrams_get").length;
+    await mounted.slot.behavior.emitRealtime("diagrams-changed", {
+      action: "saved",
+      diagramId: "diag_a",
+      title: "Первая",
+      updatedAt: Date.now() + 5_000,
+    });
+    expect(rpcCalls(mounted.slot, "diagrams_get").length).toBe(getsBefore);
+  });
+});
+
+describe("disk save modal", () => {
+  it("submits on Enter and warns about an existing file", async () => {
+    const mounted = mount();
+    await mounted.slot.findByRole("button", { name: "Блок: Старт" });
+
+    fireEvent.click(
+      await mounted.slot.findByRole("button", { name: /^Сохранить$/u }),
+    );
+    fireEvent.click(
+      await mounted.slot.findByRole("menuitem", { name: "SVG" }),
+    );
+
+    const nameInput = await mounted.slot.findByLabelText("Имя файла");
+    fireEvent.change(nameInput, { target: { value: "existing.svg" } });
+
+    await mounted.slot.findByText(/уже есть/u);
+    fireEvent.keyDown(nameInput, { key: "Enter" });
+
+    await waitFor(() => {
+      expect(mounted.savedFiles).toContain("existing.svg");
+    });
+    expect(rpcCalls(mounted.slot, "fs_list_dir").length).toBeGreaterThan(0);
+  });
+});
+
+describe("inline delete confirmation", () => {
+  it("requires a second click before deleting a diagram", async () => {
+    const mounted = mount();
+    await mounted.slot.findByLabelText("Удалить «Первая»");
+
+    const deleteButton = await mounted.slot.findByLabelText("Удалить «Первая»");
+    fireEvent.click(deleteButton);
+    expect(rpcCalls(mounted.slot, "diagrams_delete")).toHaveLength(0);
+
+    const confirmButton = await mounted.slot.findByLabelText(
+      "Подтвердить удаление «Первая»",
+    );
+    fireEvent.click(confirmButton);
+    await waitFor(() => {
+      expect(rpcCalls(mounted.slot, "diagrams_delete")).toHaveLength(1);
+    });
+  });
+});
+
+describe("import and unmount safety", () => {
+  it("imports JSON under a fresh id and keeps the existing diagram", async () => {
+    const mounted = mount();
+    await mounted.slot.findByRole("button", { name: "Блок: Старт" });
+
+    const imported = createDefaultDiagram("Импорт", "diag_a");
+    const file = new File([JSON.stringify(imported)], "diagram.flow.json", {
+      type: "application/json",
+    });
+    Object.defineProperty(file, "text", {
+      value: async () => JSON.stringify(imported),
+    });
+    const input = mounted.slot.container.querySelector(
+      'input[type="file"]',
+    ) as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [file] } });
+
+    await waitFor(() => {
+      expect(mounted.saves).toHaveLength(1);
+    });
+    expect(mounted.saves[0]?.id).not.toBe("diag_a");
+    expect(mounted.docs.has("diag_a")).toBe(true);
+    expect(mounted.saves[0]?.title).toBe("Импорт");
+  });
+
+  it("flushes the pending snapshot when the panel unmounts", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    fireEvent.click(
+      await mounted.slot.findByRole("button", { name: "Добавить ветку" }),
+    );
+
+    mounted.slot.lifecycle.unmount();
+    await waitFor(() => {
+      expect(rpcCalls(mounted.slot, "diagrams_save")).toHaveLength(1);
+    });
+    const saved = rpcCalls(mounted.slot, "diagrams_save")[0]?.input as {
+      diagram: DiagramDocument;
+    };
+    expect(saved.diagram.nodes.length).toBeGreaterThan(1);
+  });
+});
+
+describe("dragging", () => {
+  it("cancels a pointer-cancelled drag and commits a completed one", async () => {
+    const mounted = mount();
+    const node = await mounted.slot.findByRole("button", {
+      name: "Блок: Старт",
+    });
+
+    fireEvent.pointerDown(node, {
+      button: 0,
+      pointerId: 1,
+      clientX: 100,
+      clientY: 100,
+    });
+    fireEvent.pointerMove(node, {
+      pointerId: 1,
+      clientX: 160,
+      clientY: 130,
+    });
+    fireEvent.pointerCancel(node, { pointerId: 1 });
+    expect(mounted.saves).toHaveLength(0);
+
+    fireEvent.pointerDown(node, {
+      button: 0,
+      pointerId: 2,
+      clientX: 100,
+      clientY: 100,
+    });
+    fireEvent.pointerMove(node, {
+      pointerId: 2,
+      clientX: 160,
+      clientY: 130,
+    });
+    fireEvent.pointerUp(node, { pointerId: 2, clientX: 160, clientY: 130 });
+
+    await waitFor(() => {
+      expect(mounted.saves).toHaveLength(1);
+    });
+    const moved = mounted.saves[0]?.nodes[0];
+    expect(moved?.manualPosition).toBe(true);
+    expect(moved?.x).not.toBe(0);
+  });
+});
+
+describe("hover bridge for the + button", () => {
+  it("survives the gap, stays while hovering the bridge, then hides", async () => {
+    const mounted = mount();
+    const node = await mounted.slot.findByRole("button", {
+      name: "Блок: Старт",
+    });
+    fireEvent.pointerEnter(node);
+    fireEvent.pointerOver(node);
+    await mounted.slot.findByRole("button", { name: "Добавить ветку" });
+
+    fireEvent.pointerLeave(node);
+    fireEvent.pointerOut(node);
+    // Inside the 150 ms grace window the button is still there.
+    expect(
+      mounted.slot.queryByRole("button", { name: "Добавить ветку" }),
+    ).not.toBeNull();
+
+    const bridge = mounted.slot.container.querySelector(
+      "[data-flow-plus-bridge]",
+    ) as HTMLElement;
+    expect(bridge).not.toBeNull();
+    fireEvent.pointerEnter(bridge);
+    fireEvent.pointerOver(bridge);
+
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(
+      mounted.slot.queryByRole("button", { name: "Добавить ветку" }),
+    ).not.toBeNull();
+
+    fireEvent.pointerLeave(bridge);
+    fireEvent.pointerOut(bridge);
+    await waitFor(
+      () => {
+        expect(
+          mounted.slot.queryByRole("button", { name: "Добавить ветку" }),
+        ).toBeNull();
+      },
+      { timeout: 1_000 },
+    );
+  });
+});
+
+describe("failed autosave recovery", () => {
+  it("retries the unsaved snapshot when switching diagrams", async () => {
+    const mounted = mount({ failSaves: 1 });
+    await selectRoot(mounted);
+    fireEvent.click(
+      await mounted.slot.findByRole("button", { name: "Добавить ветку" }),
+    );
+
+    await waitFor(() => {
+      expect(rpcCalls(mounted.slot, "diagrams_save")).toHaveLength(1);
+    });
+    expect(mounted.saves).toHaveLength(0);
+
+    fireEvent.click(await mounted.slot.findByLabelText("Открыть «Вторая»"));
+
+    await waitFor(() => {
+      expect(rpcCalls(mounted.slot, "diagrams_save")).toHaveLength(2);
+    });
+    expect(mounted.saves).toHaveLength(1);
+    expect(mounted.saves[0]?.id).toBe("diag_a");
+    expect(mounted.saves[0]?.nodes.length).toBeGreaterThan(1);
+    await waitFor(() => {
+      expect(
+        rpcCalls(mounted.slot, "diagrams_get").some(
+          (call) => (call.input as { id?: string }).id === "diag_b",
+        ),
+      ).toBe(true);
+    });
+  });
+});
+
+describe("empty filename", () => {
+  it("ignores Enter when the filename is blank", async () => {
+    const mounted = mount();
+    await mounted.slot.findByRole("button", { name: "Блок: Старт" });
+    fireEvent.click(
+      await mounted.slot.findByRole("button", { name: /^Сохранить$/u }),
+    );
+    fireEvent.click(await mounted.slot.findByRole("menuitem", { name: "SVG" }));
+
+    const input = (await mounted.slot.findByLabelText(
+      "Имя файла",
+    )) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "   " } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(mounted.savedFiles).toHaveLength(0);
+    expect(input.value).toBe("   ");
+  });
+});
+
+function stubMatchMedia(matches: boolean): () => void {
+  const original = (window as { matchMedia?: unknown }).matchMedia;
+  (window as { matchMedia?: unknown }).matchMedia = (query: string) => ({
+    matches,
+    media: query,
+    onchange: null,
+    addListener: () => undefined,
+    removeListener: () => undefined,
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+    dispatchEvent: () => false,
+  });
+  return () => {
+    (window as { matchMedia?: unknown }).matchMedia = original;
+  };
+}
+
+const FOLDER: DiagramFolder = {
+  id: "folder_1",
+  name: "Работа",
+  parentId: null,
+  createdAt: 1,
+  updatedAt: 1,
+};
+
+describe("folders UI", () => {
+  it("creates a diagram inside a folder", async () => {
+    const mounted = mount({ folders: [FOLDER] });
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Создать диаграмму в папке «Работа»"),
+    );
+    await waitFor(() => {
+      expect(mounted.saves).toHaveLength(1);
+    });
+    expect(mounted.saves[0]?.folderId).toBe(FOLDER.id);
+  });
+
+  it("moves a diagram into a folder through the row menu and collapses it", async () => {
+    const mounted = mount({ folders: [FOLDER] });
+    await mounted.slot.findByLabelText("Открыть «Первая»");
+
+    fireEvent.click(
+      mounted.slot.getByLabelText("Переместить «Первая» в папку"),
+    );
+    const menu = await mounted.slot.findByRole("menu", {
+      name: "Папка для «Первая»",
+    });
+    // Portaled out of the scrollable sidebar with a fixed position.
+    expect(menu.parentElement).toBe(document.body);
+    expect(menu.style.position).toBe("fixed");
+    fireEvent.click(await mounted.slot.findByRole("menuitem", { name: "Работа" }));
+
+    await waitFor(() => {
+      expect(
+        rpcCalls(mounted.slot, "diagrams_move_folder"),
+      ).toHaveLength(1);
+    });
+    expect(mounted.docs.get("diag_a")?.folderId).toBe(FOLDER.id);
+    expect(
+      await mounted.slot.findByLabelText("Папка «Работа», 1 диаграмм"),
+    ).toBeTruthy();
+
+    fireEvent.click(mounted.slot.getByLabelText("Свернуть папку «Работа»"));
+    expect(mounted.slot.queryByLabelText("Открыть «Первая»")).toBeNull();
+    fireEvent.click(mounted.slot.getByLabelText("Развернуть папку «Работа»"));
+    expect(await mounted.slot.findByLabelText("Открыть «Первая»")).toBeTruthy();
+  });
+
+  it("moves a diagram into a folder by drag and drop", async () => {
+    const mounted = mount({ folders: [FOLDER] });
+    const row = await mounted.slot.findByLabelText("Открыть «Первая»");
+    const data: Record<string, string> = {};
+    const dataTransfer = {
+      setData: (type: string, value: string) => {
+        data[type] = value;
+      },
+      getData: (type: string) => data[type] ?? "",
+      effectAllowed: "move",
+      dropEffect: "move",
+    };
+
+    fireEvent.dragStart(row, { dataTransfer });
+    const folderRow = mounted.slot.getByLabelText("Папка «Работа», 0 диаграмм");
+    const target = folderRow.closest("li") as HTMLElement;
+    fireEvent.dragOver(target, { dataTransfer });
+    fireEvent.drop(target, { dataTransfer });
+
+    await waitFor(() => {
+      expect(rpcCalls(mounted.slot, "diagrams_move_folder")).toHaveLength(1);
+    });
+    expect(mounted.docs.get("diag_a")?.folderId).toBe(FOLDER.id);
+  });
+
+  it("moves a diagram back to the root through the menu", async () => {
+    const mounted = mount({ folders: [FOLDER] });
+    mounted.docs.set("diag_a", {
+      ...(mounted.docs.get("diag_a") as DiagramDocument),
+      folderId: FOLDER.id,
+    });
+    const row = await mounted.slot.findByLabelText("Переместить «Первая» в папку");
+    fireEvent.click(row);
+    fireEvent.click(
+      await mounted.slot.findByRole("menuitem", { name: "Без папки" }),
+    );
+    await waitFor(() => {
+      expect(rpcCalls(mounted.slot, "diagrams_move_folder")).toHaveLength(1);
+    });
+    expect(mounted.docs.get("diag_a")?.folderId).toBeNull();
+  });
+
+  it("deletes a folder after a second click and keeps its diagrams", async () => {
+    const mounted = mount({ folders: [FOLDER] });
+    await mounted.slot.findByLabelText("Открыть «Первая»");
+
+    fireEvent.click(mounted.slot.getByLabelText("Удалить папку «Работа»"));
+    expect(rpcCalls(mounted.slot, "folders_delete")).toHaveLength(0);
+    fireEvent.click(
+      mounted.slot.getByLabelText("Подтвердить удаление папки «Работа»"),
+    );
+
+    await waitFor(() => {
+      expect(rpcCalls(mounted.slot, "folders_delete")).toHaveLength(1);
+    });
+    expect(
+      mounted.slot.queryByLabelText("Удалить папку «Работа»"),
+    ).toBeNull();
+    expect(await mounted.slot.findByLabelText("Открыть «Первая»")).toBeTruthy();
+    expect(mounted.docs.has("diag_a")).toBe(true);
+  });
+
+  it("creates a folder from the sidebar", async () => {
+    const mounted = mount();
+    fireEvent.click(await mounted.slot.findByLabelText("Создать папку"));
+    const input = mounted.slot.getByLabelText("Название новой папки");
+    fireEvent.change(input, { target: { value: "Новая" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    // Blur follows Enter; only one RPC may be issued.
+    fireEvent.blur(input);
+
+    await waitFor(() => {
+      expect(rpcCalls(mounted.slot, "folders_create")).toHaveLength(1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(rpcCalls(mounted.slot, "folders_create")).toHaveLength(1);
+    expect(await mounted.slot.findByText("Новая")).toBeTruthy();
+  });
+});
+
+describe("right panel", () => {
+  it("starts on notes on a desktop viewport", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const mounted = mount({ diagramNotes: "# План" });
+      expect(
+        await mounted.slot.findByLabelText("Текст заметок в Markdown"),
+      ).toBeTruthy();
+      expect(mounted.slot.getByText("Заметки .md")).toBeTruthy();
+      expect(mounted.slot.getByText("Код UML")).toBeTruthy();
+    } finally {
+      restore();
+    }
+  });
+
+  it("starts hidden on narrow screens and toggles notes and UML in one click", async () => {
+    const mounted = mount();
+    await mounted.slot.findByLabelText("Открыть «Первая»");
+    expect(
+      mounted.slot.queryByLabelText("Текст заметок в Markdown"),
+    ).toBeNull();
+
+    fireEvent.click(mounted.slot.getByLabelText("Заметки Markdown"));
+    expect(
+      await mounted.slot.findByLabelText("Текст заметок в Markdown"),
+    ).toBeTruthy();
+
+    fireEvent.click(mounted.slot.getByLabelText("Код UML"));
+    expect(await mounted.slot.findByText("UML Activity")).toBeTruthy();
+
+    fireEvent.click(mounted.slot.getByLabelText("Скрыть правую панель"));
+    await waitFor(() => {
+      expect(mounted.slot.queryByText("UML Activity")).toBeNull();
+    });
+  });
+
+  it("edits notes without adding canvas undo history and toggles a checkbox", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const mounted = mount({ diagramNotes: "- [ ] Пункт" });
+      const textarea = await mounted.slot.findByLabelText(
+        "Текст заметок в Markdown",
+      );
+      fireEvent.change(textarea, { target: { value: "- [ ] Пункт\n- [x] Ещё" } });
+
+      const undoButton = mounted.slot.getByLabelText("Отменить (⌘Z)") as HTMLButtonElement;
+      expect(undoButton.disabled).toBe(true);
+
+      fireEvent.click(mounted.slot.getByText("Просмотр"));
+      fireEvent.click(
+        await mounted.slot.findByRole("checkbox", {
+          name: "Отметить пункт выполненным",
+        }),
+      );
+
+      mounted.slot.lifecycle.unmount();
+      await waitFor(() => {
+        expect(mounted.saves.length).toBeGreaterThan(0);
+      });
+      expect(mounted.saves.at(-1)?.notes).toContain("- [x] Пункт");
+    } finally {
+      restore();
+    }
+  });
+});
+
+describe("undo keeps non-canvas fields", () => {
+  it("restores the canvas but not notes or the folder", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const mounted = mount({ folders: [FOLDER] });
+      await selectRoot(mounted);
+      fireEvent.click(
+        await mounted.slot.findByRole("button", { name: "Добавить ветку" }),
+      );
+
+      const textarea = await mounted.slot.findByLabelText(
+        "Текст заметок в Markdown",
+      );
+      fireEvent.change(textarea, {
+        target: { value: "# Важная заметка" },
+      });
+
+      fireEvent.click(
+        mounted.slot.getByLabelText("Переместить «Первая» в папку"),
+      );
+      fireEvent.click(
+        await mounted.slot.findByRole("menuitem", { name: "Работа" }),
+      );
+      await waitFor(() => {
+        expect(
+          rpcCalls(mounted.slot, "diagrams_move_folder"),
+        ).toHaveLength(1);
+      });
+
+      fireEvent.click(mounted.slot.getByLabelText("Отменить (⌘Z)"));
+      await waitFor(() => {
+        expect(mounted.slot.queryByText("Новый блок")).toBeNull();
+      });
+      expect((textarea as HTMLTextAreaElement).value).toBe(
+        "# Важная заметка",
+      );
+
+      mounted.slot.lifecycle.unmount();
+      await waitFor(() => {
+        expect(mounted.saves.length).toBeGreaterThan(0);
+      });
+      const saved = mounted.saves.at(-1) as DiagramDocument;
+      expect(saved.nodes).toHaveLength(1);
+      expect(saved.notes).toBe("# Важная заметка");
+      expect(saved.folderId).toBe(FOLDER.id);
+    } finally {
+      restore();
+    }
+  });
+});
+
+describe("realtime folder events", () => {
+  it("patches only folderId on moved and keeps unsaved canvas edits", async () => {
+    const mounted = mount({ folders: [FOLDER] });
+    await selectRoot(mounted);
+    fireEvent.click(
+      await mounted.slot.findByRole("button", { name: "Добавить ветку" }),
+    );
+    const getsBefore = rpcCalls(mounted.slot, "diagrams_get").length;
+
+    await mounted.slot.behavior.emitRealtime("diagrams-changed", {
+      action: "moved",
+      diagramId: "diag_a",
+      folderId: FOLDER.id,
+    });
+
+    expect(rpcCalls(mounted.slot, "diagrams_get").length).toBe(getsBefore);
+    expect(mounted.slot.getAllByText("Новый блок")).toHaveLength(1);
+
+    mounted.slot.lifecycle.unmount();
+    await waitFor(() => {
+      expect(mounted.saves.length).toBeGreaterThan(0);
+    });
+    const saved = mounted.saves.at(-1) as DiagramDocument;
+    expect(saved.nodes).toHaveLength(2);
+    expect(saved.folderId).toBe(FOLDER.id);
+  });
+
+  it("does not write again for a clean document after moved", async () => {
+    const mounted = mount({ folders: [FOLDER] });
+    await mounted.slot.findByLabelText("Открыть «Первая»");
+
+    await mounted.slot.behavior.emitRealtime("diagrams-changed", {
+      action: "moved",
+      diagramId: "diag_a",
+      folderId: FOLDER.id,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    mounted.slot.lifecycle.unmount();
+    expect(mounted.saves).toHaveLength(0);
+  });
+
+  it("patches only folderId on folder-deleted and keeps unsaved notes", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const mounted = mount({ folders: [FOLDER] });
+      await mounted.slot.findByLabelText("Открыть «Первая»");
+
+      fireEvent.click(
+        mounted.slot.getByLabelText("Переместить «Первая» в папку"),
+      );
+      fireEvent.click(
+        await mounted.slot.findByRole("menuitem", { name: "Работа" }),
+      );
+      await waitFor(() => {
+        expect(
+          rpcCalls(mounted.slot, "diagrams_move_folder"),
+        ).toHaveLength(1);
+      });
+
+      const textarea = await mounted.slot.findByLabelText(
+        "Текст заметок в Markdown",
+      );
+      fireEvent.change(textarea, { target: { value: "# Черновик" } });
+
+      await mounted.slot.behavior.emitRealtime("diagrams-changed", {
+        action: "folder-deleted",
+        folderId: FOLDER.id,
+      });
+      expect((textarea as HTMLTextAreaElement).value).toBe("# Черновик");
+
+      mounted.slot.lifecycle.unmount();
+      await waitFor(() => {
+        expect(mounted.saves.length).toBeGreaterThan(0);
+      });
+      const saved = mounted.saves.at(-1) as DiagramDocument;
+      expect(saved.folderId).toBeNull();
+      expect(saved.notes).toBe("# Черновик");
+    } finally {
+      restore();
+    }
+  });
+});
+
+describe("disabled control tooltips", () => {
+  it("shows a tooltip on the disabled Undo button", async () => {
+    const mounted = mount();
+    await mounted.slot.findByLabelText("Открыть «Первая»");
+
+    const undo = mounted.slot.getByLabelText(
+      "Отменить (⌘Z)",
+    ) as HTMLButtonElement;
+    expect(undo.disabled).toBe(true);
+    fireEvent.pointerEnter(undo.parentElement as HTMLElement);
+
+    const tooltip = await mounted.slot.findByRole("tooltip");
+    expect(tooltip.textContent).toContain("Отменить последнее изменение холста");
+  });
+});
+
+describe("status bar", () => {
+  it("renders the direction in Russian", async () => {
+    const mounted = mount();
+    await mounted.slot.findByLabelText("Открыть «Первая»");
+    expect(mounted.slot.container.textContent).toContain("блоков · Вниз");
+    fireEvent.click(
+      mounted.slot.getByLabelText("Направление роста веток"),
+    );
+    await waitFor(() => {
+      expect(mounted.slot.container.textContent).toContain("блоков · Вправо");
+    });
+  });
+});
+
+const NOTE: NoteDocument = {
+  id: "note_1",
+  title: "Идеи",
+  content: "# Идеи\n- [ ] шаг",
+  folderId: null,
+  createdAt: 1,
+  updatedAt: 1,
+};
+
+describe("standalone .md notes", () => {
+  it("creates a note and edits it with auto-save", async () => {
+    const mounted = mount();
+    fireEvent.click(await mounted.slot.findByLabelText("Новая заметка .md"));
+
+    await waitFor(() => {
+      expect(mounted.noteSaves).toHaveLength(1);
+    });
+    const textarea = await mounted.slot.findByLabelText(
+      "Текст заметки Markdown",
+    );
+    fireEvent.change(textarea, { target: { value: "# Черновик" } });
+
+    mounted.slot.lifecycle.unmount();
+    await waitFor(() => {
+      expect(mounted.noteSaves.length).toBeGreaterThan(1);
+    });
+    expect(mounted.noteSaves.at(-1)?.content).toBe("# Черновик");
+  });
+
+  it("flushes note edits before switching to a diagram", async () => {
+    const mounted = mount({ standaloneNotes: [NOTE] });
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+    );
+    const textarea = await mounted.slot.findByLabelText(
+      "Текст заметки Markdown",
+    );
+    fireEvent.change(textarea, { target: { value: "# Обновлено" } });
+
+    fireEvent.click(await mounted.slot.findByLabelText("Открыть «Первая»"));
+    await waitFor(() => {
+      expect(mounted.noteSaves.length).toBeGreaterThan(0);
+    });
+    expect(mounted.noteSaves.at(-1)?.content).toBe("# Обновлено");
+    expect(await mounted.slot.findByRole("button", { name: "Блок: Старт" })).toBeTruthy();
+  });
+
+  it("moves and deletes a note from the sidebar", async () => {
+    const mounted = mount({ folders: [FOLDER], standaloneNotes: [NOTE] });
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Переместить заметку «Идеи» в папку"),
+    );
+    fireEvent.click(await mounted.slot.findByRole("menuitem", { name: "Работа" }));
+    await waitFor(() => {
+      expect(mounted.noteDocs.get("note_1")?.folderId).toBe(FOLDER.id);
+    });
+
+    fireEvent.click(await mounted.slot.findByLabelText("Удалить заметку «Идеи»"));
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Подтвердить удаление заметки «Идеи»"),
+    );
+    await waitFor(() => {
+      expect(mounted.noteDocs.has("note_1")).toBe(false);
+    });
+  });
+
+  it("toggles a checkbox in the preview and saves it", async () => {
+    const mounted = mount({ standaloneNotes: [NOTE] });
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+    );
+    fireEvent.click(await mounted.slot.findByText("Просмотр"));
+    expect(
+      mounted.slot.queryByLabelText("Жирный текст (**текст**)"),
+    ).toBeNull();
+    fireEvent.click(
+      await mounted.slot.findByRole("checkbox", {
+        name: "Отметить пункт выполненным",
+      }),
+    );
+    await waitFor(() => {
+      expect(mounted.noteSaves.at(-1)?.content).toContain("- [x] шаг");
+    });
+  });
+});
+
+describe("two-level folders UI", () => {
+  const L1: DiagramFolder = { ...FOLDER };
+  const L2: DiagramFolder = {
+    id: "folder_2",
+    name: "Backend",
+    parentId: FOLDER.id,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+
+  it("renders a subfolder and only L1 offers + Подпапка", async () => {
+    const mounted = mount({ folders: [L1, L2] });
+    await mounted.slot.findByText("Backend");
+    expect(
+      mounted.slot.getByLabelText("Создать подпапку в «Работа»"),
+    ).toBeTruthy();
+    expect(
+      mounted.slot.queryByLabelText("Создать подпапку в «Backend»"),
+    ).toBeNull();
+
+    // Collapse the parent first: creating a subfolder must reveal it again.
+    fireEvent.click(mounted.slot.getByLabelText("Свернуть папку «Работа»"));
+    expect(mounted.slot.queryByText("Backend")).toBeNull();
+    fireEvent.click(mounted.slot.getByLabelText("Создать подпапку в «Работа»"));
+    const input = mounted.slot.getByLabelText("Название новой папки");
+    expect(
+      (input as HTMLInputElement).placeholder,
+    ).toBe("Название подпапки в «Работа»");
+    fireEvent.change(input, { target: { value: "Новая" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => {
+      expect(rpcCalls(mounted.slot, "folders_create")).toHaveLength(1);
+    });
+    const call = rpcCalls(mounted.slot, "folders_create")[0]?.input as {
+      parentId?: string | null;
+    };
+    expect(call.parentId).toBe(FOLDER.id);
+    expect(await mounted.slot.findByText("Новая")).toBeTruthy();
+  });
+
+  it("offers subfolders in the move menu", async () => {
+    const mounted = mount({ folders: [L1, L2] });
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Переместить «Первая» в папку"),
+    );
+    const submenuItem = await mounted.slot.findByRole("menuitem", {
+      name: "Backend",
+    });
+    fireEvent.click(submenuItem);
+    await waitFor(() => {
+      expect(
+        rpcCalls(mounted.slot, "diagrams_move_folder"),
+      ).toHaveLength(1);
+    });
+    const call = rpcCalls(mounted.slot, "diagrams_move_folder")[0]?.input as {
+      folderId: string | null;
+    };
+    expect(call.folderId).toBe(L2.id);
+  });
+});
+
+describe("storage settings", () => {
+  it("opens from the sidebar footer and saves the disk folder", async () => {
+    const mounted = mount();
+    fireEvent.click(await mounted.slot.findByLabelText("Настройки хранения"));
+
+    const dialog = await mounted.slot.findByRole("dialog", {
+      name: "Настройки хранения диаграмм",
+    });
+    const input = within(dialog).getByLabelText(
+      "Папка хранения (пусто — база BB)",
+    );
+    fireEvent.change(input, { target: { value: "~/Documents/bb-diagrams" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Сохранить" }));
+
+    await waitFor(() => {
+      expect(rpcCalls(mounted.slot, "settings_set")).toHaveLength(1);
+    });
+    const call = rpcCalls(mounted.slot, "settings_set")[0]?.input as {
+      storageDir: string;
+      migrate: boolean;
+    };
+    expect(call.storageDir).toBe("~/Documents/bb-diagrams");
+    // Source has diagrams, so migration is checked by default.
+    expect(call.migrate).toBe(true);
+  });
+
+  it("refreshes the catalog on storage-changed", async () => {
+    const mounted = mount();
+    await waitFor(() => {
+      expect(rpcCalls(mounted.slot, "diagrams_list").length).toBeGreaterThan(0);
+    });
+    const before = rpcCalls(mounted.slot, "diagrams_list").length;
+    await mounted.slot.behavior.emitRealtime("diagrams-changed", {
+      action: "storage-changed",
+      mode: "fs",
+    });
+    expect(rpcCalls(mounted.slot, "diagrams_list").length).toBeGreaterThan(
+      before,
+    );
+  });
+
+  it("registers the storage settings section", async () => {
+    const app = await loadPluginApp(() => import("../app"));
+    expect(app.settingsSections.map((section) => section.id)).toContain(
+      "storage",
+    );
+  });
+});
+
+describe("standalone note safety", () => {
+  it("flushes note edits before creating a diagram", async () => {
+    const mounted = mount({ standaloneNotes: [NOTE] });
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+    );
+    fireEvent.change(await mounted.slot.findByLabelText("Текст заметки Markdown"), {
+      target: { value: "# Перед диаграммой" },
+    });
+
+    const newButtons = await mounted.slot.findAllByLabelText("Новая диаграмма");
+    fireEvent.click(newButtons[newButtons.length - 1] as HTMLElement);
+
+    await waitFor(() => {
+      expect(mounted.noteSaves.at(-1)?.content).toBe("# Перед диаграммой");
+    });
+    await waitFor(() => {
+      expect(mounted.slot.queryByLabelText("Текст заметки Markdown")).toBeNull();
+    });
+  });
+
+  it("does not mutate the hidden diagram from note preview shortcuts", async () => {
+    const mounted = mount({ standaloneNotes: [NOTE] });
+    await selectRoot(mounted);
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+    );
+    fireEvent.click(await mounted.slot.findByText("Просмотр"));
+    fireEvent.keyDown(window, { key: "Delete" });
+    fireEvent.keyDown(window, { key: "Backspace" });
+    fireEvent.keyDown(window, { key: "z", metaKey: true });
+
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    expect(rpcCalls(mounted.slot, "diagrams_save")).toHaveLength(0);
+  });
+
+  it("deletes a note only after a second click", async () => {
+    const mounted = mount({ standaloneNotes: [NOTE] });
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+    );
+    fireEvent.click(await mounted.slot.findByLabelText("Удалить заметку"));
+    expect(mounted.noteDocs.has("note_1")).toBe(true);
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Подтвердить удаление заметки"),
+    );
+    await waitFor(() => {
+      expect(mounted.noteDocs.has("note_1")).toBe(false);
+    });
+  });
+
+  it("falls back to a non-empty title on blur", async () => {
+    const mounted = mount({ standaloneNotes: [NOTE] });
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+    );
+    const title = await mounted.slot.findByLabelText("Название заметки");
+    fireEvent.change(title, { target: { value: "   " } });
+    fireEvent.blur(title);
+    await waitFor(() => {
+      expect(mounted.noteSaves.at(-1)?.title).toBe("Без названия");
+    });
+  });
+
+  it("flushes pending edits when the editor is closed", async () => {
+    const mounted = mount({ standaloneNotes: [NOTE] });
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+    );
+    fireEvent.change(await mounted.slot.findByLabelText("Текст заметки Markdown"), {
+      target: { value: "# На закрытии" },
+    });
+    fireEvent.click(await mounted.slot.findByLabelText("Закрыть заметку"));
+    await waitFor(() => {
+      expect(mounted.noteSaves.at(-1)?.content).toBe("# На закрытии");
+    });
+    expect(mounted.slot.queryByLabelText("Текст заметки Markdown")).toBeNull();
+  });
+});
+
+describe("realtime note and storage recovery", () => {
+  const L1: DiagramFolder = { ...FOLDER };
+  const L2: DiagramFolder = {
+    id: "folder_2",
+    name: "Backend",
+    parentId: FOLDER.id,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+
+  it("moves an active note and diagram to the parent L1 on L2 deletion", async () => {
+    const mounted = mount({
+      folders: [L1, L2],
+      standaloneNotes: [{ ...NOTE, folderId: L2.id }],
+      diagramFolderId: L2.id,
+    });
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+    );
+    await mounted.slot.findByLabelText("Текст заметки Markdown");
+    await mounted.slot.behavior.emitRealtime("diagrams-changed", {
+      action: "folder-deleted",
+      folderId: L2.id,
+      targetFolderId: L1.id,
+    });
+    fireEvent.change(await mounted.slot.findByLabelText("Текст заметки Markdown"), {
+      target: { value: "# После удаления папки" },
+    });
+    await waitFor(() => {
+      expect(mounted.noteSaves.at(-1)?.folderId).toBe(L1.id);
+    });
+
+    fireEvent.click(await mounted.slot.findByLabelText("Закрыть заметку"));
+    await selectRoot(mounted);
+    fireEvent.click(
+      await mounted.slot.findByRole("button", { name: "Добавить ветку" }),
+    );
+    await waitFor(() => {
+      expect(mounted.saves.length).toBeGreaterThan(0);
+    });
+    expect(mounted.saves.at(-1)?.folderId).toBe(L1.id);
+  });
+
+  it("switches to the first diagram when the current one disappears", async () => {
+    const mounted = mount();
+    await waitFor(() => {
+      expect(rpcCalls(mounted.slot, "diagrams_list").length).toBeGreaterThan(0);
+    });
+    mounted.docs.delete("diag_a");
+    await mounted.slot.behavior.emitRealtime("diagrams-changed", {
+      action: "storage-changed",
+      mode: "fs",
+    });
+    await waitFor(() => {
+      expect(
+        rpcCalls(mounted.slot, "diagrams_get").some(
+          (call) => (call.input as { id?: string }).id === "diag_b",
+        ),
+      ).toBe(true);
+    });
+  });
+
+  it("closes an active note that disappeared from the new storage", async () => {
+    const mounted = mount({ standaloneNotes: [NOTE] });
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+    );
+    mounted.noteDocs.delete("note_1");
+    await mounted.slot.behavior.emitRealtime("diagrams-changed", {
+      action: "storage-changed",
+      mode: "kv",
+    });
+    await waitFor(() => {
+      expect(mounted.slot.queryByLabelText("Текст заметки Markdown")).toBeNull();
+    });
+  });
+
+  it("falls back to Home when the picker's initial folder is gone", async () => {
+    const mounted = mount({
+      settingsResolvedDir: "/missing",
+      fsListFailPaths: ["/missing"],
+    });
+    fireEvent.click(await mounted.slot.findByLabelText("Настройки хранения"));
+    const dialog = await mounted.slot.findByRole("dialog", {
+      name: "Настройки хранения диаграмм",
+    });
+    fireEvent.click(within(dialog).getAllByRole("button", { name: "Выбрать…" })[0] as HTMLElement);
+
+    const picker = await mounted.slot.findByRole("dialog", {
+      name: "Папка хранения диаграмм и заметок",
+    });
+    await waitFor(() => {
+      expect(within(picker).getAllByText("/tmp").length).toBeGreaterThan(0);
+    });
+    fireEvent.click(
+      within(picker).getByRole("button", { name: "Выбрать эту папку" }),
+    );
+    expect(
+      (within(dialog).getByLabelText("Папка хранения (пусто — база BB)") as HTMLInputElement)
+        .value,
+    ).toBe("/tmp");
+  });
+});
+
+describe("note loading races and picker keyboard", () => {
+  const NOTE_B: NoteDocument = {
+    id: "note_2",
+    title: "Планы",
+    content: "# Планы",
+    folderId: null,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+
+  it("ignores a slow note response after another note was opened", async () => {
+    const mounted = mount({
+      standaloneNotes: [NOTE, NOTE_B],
+      noteGetDelayById: { note_1: 200 },
+    });
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+    );
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Открыть заметку «Планы»"),
+    );
+    const textarea = await mounted.slot.findByLabelText(
+      "Текст заметки Markdown",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect((textarea as HTMLTextAreaElement).value).toBe("# Планы");
+  });
+
+  it("closes the folder picker with Escape", async () => {
+    const mounted = mount();
+    fireEvent.click(await mounted.slot.findByLabelText("Настройки хранения"));
+    const dialog = await mounted.slot.findByRole("dialog", {
+      name: "Настройки хранения диаграмм",
+    });
+    fireEvent.click(
+      within(dialog).getAllByRole("button", { name: "Выбрать…" })[0] as HTMLElement,
+    );
+    const picker = await mounted.slot.findByRole("dialog", {
+      name: "Папка хранения диаграмм и заметок",
+    });
+    await waitFor(() => {
+      expect(
+        (within(picker).getByRole("button", {
+          name: "Выбрать эту папку",
+        }) as HTMLButtonElement).disabled,
+      ).toBe(false);
+    });
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(
+        mounted.slot.queryByRole("dialog", {
+          name: "Папка хранения диаграмм и заметок",
+        }),
+      ).toBeNull();
+    });
+  });
+});
+
+describe("note editor stays open during background diagram reloads", () => {
+  it("does not close a standalone note on a silent realtime save", async () => {
+    const mounted = mount({ standaloneNotes: [NOTE] });
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+    );
+    const current = mounted.docs.get("diag_a");
+    expect(current).toBeDefined();
+    await mounted.slot.behavior.emitRealtime("diagrams-changed", {
+      action: "saved",
+      diagramId: "diag_a",
+      updatedAt: (current?.updatedAt ?? 0) + 1_000,
+    });
+
+    await waitFor(() => {
+      expect(
+        rpcCalls(mounted.slot, "diagrams_get").some(
+          (call) => (call.input as { id?: string }).id === "diag_a",
+        ),
+      ).toBe(true);
+    });
+    expect(
+      await mounted.slot.findByLabelText("Текст заметки Markdown"),
+    ).toBeTruthy();
+  });
+
+  it("flushes an empty note title as «Без названия» on unmount", async () => {
+    const mounted = mount({ standaloneNotes: [NOTE] });
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+    );
+    const title = await mounted.slot.findByLabelText("Название заметки");
+    fireEvent.change(title, { target: { value: "   " } });
+    mounted.slot.lifecycle.unmount();
+
+    await waitFor(() => {
+      expect(mounted.noteSaves.at(-1)?.title).toBe("Без названия");
+    });
+  });
+});
+
+describe("inline sidebar rename", () => {
+  it("renames the active diagram without losing unsaved edits", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    fireEvent.click(
+      await mounted.slot.findByRole("button", { name: "Добавить ветку" }),
+    );
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Переименовать диаграмму «Первая»"),
+    );
+    const input = await mounted.slot.findByLabelText(
+      "Новое название диаграммы «Первая»",
+    );
+    fireEvent.change(input, { target: { value: "Активная новая" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(
+      () => {
+        expect(
+          mounted.saves.some(
+            (doc) => doc.id === "diag_a" && doc.title === "Активная новая",
+          ),
+        ).toBe(true);
+      },
+      { timeout: 2_500 },
+    );
+    const saved = mounted.saves.find((doc) => doc.id === "diag_a");
+    expect(saved?.nodes.length).toBeGreaterThan(1);
+    expect(mounted.slot.getAllByText("Активная новая").length).toBeGreaterThan(0);
+  });
+
+  it("renames an inactive diagram via double-click and keeps the active one", async () => {
+    const mounted = mount();
+    fireEvent.doubleClick(
+      await mounted.slot.findByLabelText("Открыть «Вторая»"),
+    );
+    const input = await mounted.slot.findByLabelText(
+      "Новое название диаграммы «Вторая»",
+    );
+    fireEvent.change(input, { target: { value: "Фоновая" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() => {
+      expect(
+        rpcCalls(mounted.slot, "diagrams_get").some(
+          (call) => (call.input as { id?: string }).id === "diag_b",
+        ),
+      ).toBe(true);
+    });
+    await waitFor(() => {
+      expect(
+        mounted.saves.some(
+          (doc) => doc.id === "diag_b" && doc.title === "Фоновая",
+        ),
+      ).toBe(true);
+    });
+    expect(
+      (await mounted.slot.findByLabelText("Название диаграммы") as HTMLInputElement)
+        .value,
+    ).toBe("Первая");
+    expect(await mounted.slot.findByRole("button", { name: "Блок: Старт" })).toBeTruthy();
+  });
+
+  it("renames an active note from the sidebar", async () => {
+    const mounted = mount({ standaloneNotes: [NOTE] });
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+    );
+    await mounted.slot.findByLabelText("Текст заметки Markdown");
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Переименовать заметку «Идеи»"),
+    );
+    const input = await mounted.slot.findByLabelText(
+      "Новое название заметки «Идеи»",
+    );
+    fireEvent.change(input, { target: { value: "Новые планы" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    expect(
+      (await mounted.slot.findByLabelText("Название заметки") as HTMLInputElement)
+        .value,
+    ).toBe("Новые планы");
+    await waitFor(
+      () => {
+        expect(mounted.noteSaves.at(-1)?.title).toBe("Новые планы");
+      },
+      { timeout: 2_500 },
+    );
+  });
+
+  it("cancels a sidebar rename with Escape without RPC", async () => {
+    const mounted = mount({ standaloneNotes: [NOTE] });
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Переименовать заметку «Идеи»"),
+    );
+    const input = await mounted.slot.findByLabelText(
+      "Новое название заметки «Идеи»",
+    );
+    expect(
+      mounted.slot.queryByLabelText("Переименовать заметку «Идеи»"),
+    ).toBeNull();
+    expect(input.closest("li")?.getAttribute("draggable")).toBe("false");
+    fireEvent.change(input, { target: { value: "Не сохранять" } });
+    fireEvent.keyDown(input, { key: "Escape" });
+
+    expect(mounted.slot.queryByText("Не сохранять")).toBeNull();
+    expect(rpcCalls(mounted.slot, "notes_get")).toHaveLength(0);
+    expect(rpcCalls(mounted.slot, "notes_save")).toHaveLength(0);
+    expect(await mounted.slot.findByText("Идеи")).toBeTruthy();
+  });
+});
+
+describe("top title editing", () => {
+  it("reverts the diagram title on Escape without saving", async () => {
+    const mounted = mount();
+    const input = await mounted.slot.findByLabelText("Название диаграммы");
+    fireEvent.change(input, { target: { value: "Не сохранять" } });
+    fireEvent.keyDown(input, { key: "Escape" });
+
+    await waitFor(() => {
+      expect((input as HTMLInputElement).value).toBe("Первая");
+    });
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    expect(rpcCalls(mounted.slot, "diagrams_save")).toHaveLength(0);
+  });
+});
