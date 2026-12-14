@@ -9,25 +9,31 @@ import {
 import { contract, type Account, type Provider } from "./contract";
 import { formatResetLabel, groupWindows, remainingPercent, selectWindow, type UsageWindow } from "./limits";
 import { getRailTarget, mountRail, subscribeRail } from "./rail";
+import { mountProviderUsagePanel } from "./provider-usage-panel";
 import { ResetButton, ResetsDialog } from "./resets";
 import "./app.css";
 
 const pluginId = "usage-rings";
 const TOOLTIP_DELAY_MS = 120;
-function useOverview() {
+const isDocumentVisible = () => document.visibilityState === "visible";
+function subscribeToVisibility(listener: () => void) {
+  document.addEventListener("visibilitychange", listener);
+  return () => document.removeEventListener("visibilitychange", listener);
+}
+function useOverview(allowStatusLineAutoRefresh = false) {
   const { threadId } = useBbContext();
   const { threads } = experimental_useSidebarThreads({ experimental_lifecycles: ["active", "archived"] });
   const hostId = threads.find(t => t.id === threadId)?.host?.id ?? null;
-  const query = experimental_useRpcQuery({ contract, method: "overview", input: { hostId } });
+  const visible = useSyncExternalStore(subscribeToVisibility, isDocumentVisible, () => false);
+  const autoRefreshStatusLine = allowStatusLineAutoRefresh && visible;
+  const query = experimental_useRpcQuery({ contract, method: "overview", input: { hostId, autoRefreshStatusLine } });
   useEffect(() => {
-    const update = () => { if (document.visibilityState === "visible") void query.refetch(); };
+    const update = () => { if (isDocumentVisible()) void query.refetch(); };
     const timer = window.setInterval(update, 60_000);
     window.addEventListener("focus", update);
-    document.addEventListener("visibilitychange", update);
     return () => {
       window.clearInterval(timer);
       window.removeEventListener("focus", update);
-      document.removeEventListener("visibilitychange", update);
     };
   }, [query.refetch]);
   return { ...query, hostId };
@@ -183,7 +189,7 @@ function ProviderRing({ provider, error, hostId, resetOpen, onShowResets }: {
 
 function Rings() {
   const target = useSyncExternalStore(subscribeRail, getRailTarget, () => null);
-  const query = useOverview();
+  const query = useOverview(target !== null);
   const [resetTarget, setResetTarget] = useState<ResetTarget | null>(null);
   const refresh = experimental_useRpcMutation({ contract, method: "refresh" });
   useEffect(() => { setResetTarget(null); }, [query.hostId]);
@@ -245,6 +251,7 @@ function Settings() {
 
 export default definePluginApp(app => {
   app.contentScripts.register({ id: "rail-anchor", mount: ({ pluginId }) => mountRail(document, pluginId) });
+  app.contentScripts.register({ id: "provider-usage-statusline", mount: ({ pluginId }) => mountProviderUsagePanel(document, pluginId) });
   app.slots.experimental_appOverlay({ id: "rings", component: Rings });
   app.slots.settingsSection({ id: "providers", title: "Индикаторы лимита", component: Settings });
 });
