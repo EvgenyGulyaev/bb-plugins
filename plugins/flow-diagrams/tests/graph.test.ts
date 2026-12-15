@@ -3,6 +3,9 @@ import {
   GAP_X,
   GAP_Y,
   NODE_SIZES,
+  SPACING_GAPS,
+  gapsFor,
+  setDiagramSpacing,
   addChildNode,
   addFreeNode,
   assertValidDiagramGraph,
@@ -18,7 +21,11 @@ import {
   updateEdge,
   updateNode,
 } from "../src/graph.ts";
-import type { DiagramDocument, DiagramNode } from "../src/types.ts";
+import type {
+  DiagramDocument,
+  DiagramNode,
+  DiagramSpacing,
+} from "../src/types.ts";
 
 function rootOf(doc: DiagramDocument): DiagramNode {
   const root = doc.nodes[0];
@@ -442,6 +449,7 @@ describe("autoLayout cycle roots", () => {
       ],
       folderId: null,
       notes: "",
+      spacing: "normal",
       createdAt: 1,
       updatedAt: 2,
     };
@@ -450,5 +458,126 @@ describe("autoLayout cycle roots", () => {
       (laid.nodes.find((node) => node.id === id) as DiagramNode).y;
     expect(y("start")).toBeLessThan(y("a"));
     expect(y("a")).toBeLessThan(y("b"));
+  });
+});
+
+describe("block spacing", () => {
+  const cases: Array<[DiagramSpacing, number, number]> = [
+    ["compact", 28, 36],
+    ["normal", 56, 72],
+    ["relaxed", 84, 104],
+  ];
+
+  function withSpacing(
+    spacing: DiagramSpacing,
+    direction: "TB" | "LR" = "TB",
+  ): DiagramDocument {
+    return { ...createDefaultDiagram("Схема", "diag_1"), direction, spacing };
+  }
+
+  it("maps every spacing to exact gaps and keeps the historical default", () => {
+    expect(SPACING_GAPS).toEqual({
+      compact: { gapX: 28, gapY: 36 },
+      normal: { gapX: GAP_X, gapY: GAP_Y },
+      relaxed: { gapX: 84, gapY: 104 },
+    });
+    expect(gapsFor()).toEqual({ gapX: 56, gapY: 72 });
+    expect(gapsFor(undefined)).toEqual({ gapX: 56, gapY: 72 });
+  });
+
+  it("places the first child with the spacing gaps in both directions", () => {
+    for (const [spacing, gapX, gapY] of cases) {
+      const tbDoc = withSpacing(spacing, "TB");
+      const root = rootOf(tbDoc);
+      const down = addChild(tbDoc, root.id);
+      expect(down.node.y).toBe(root.y + root.height + gapY);
+      expect(down.node.x).toBe(root.x + root.width / 2 - down.node.width / 2);
+
+      const lrDoc = withSpacing(spacing, "LR");
+      const leftRoot = rootOf(lrDoc);
+      const right = addChild(lrDoc, leftRoot.id);
+      expect(right.node.x).toBe(leftRoot.x + leftRoot.width + gapX);
+      expect(right.node.y).toBe(
+        leftRoot.y + leftRoot.height / 2 - right.node.height / 2,
+      );
+    }
+  });
+
+  it("spaces parallel siblings by gapX (TB) and gapY (LR)", () => {
+    for (const [spacing, gapX, gapY] of cases) {
+      const tbDoc = withSpacing(spacing, "TB");
+      const tbRoot = rootOf(tbDoc);
+      const first = addChild(tbDoc, tbRoot.id);
+      const second = addChild(first.doc, tbRoot.id);
+      const siblings = childrenOf(second.doc, tbRoot.id);
+      expect(siblings).toHaveLength(2);
+      const left = siblings[0] as DiagramNode;
+      const right = siblings[1] as DiagramNode;
+      expect(right.x - (left.x + left.width)).toBe(gapX);
+
+      const lrDoc = withSpacing(spacing, "LR");
+      const lrRoot = rootOf(lrDoc);
+      const lrFirst = addChild(lrDoc, lrRoot.id);
+      const lrSecond = addChild(lrFirst.doc, lrRoot.id);
+      const lrSiblings = childrenOf(lrSecond.doc, lrRoot.id);
+      const top = lrSiblings[0] as DiagramNode;
+      const bottom = lrSiblings[1] as DiagramNode;
+      expect(bottom.y - (top.y + top.height)).toBe(gapY);
+    }
+  });
+
+  it("lays out layers with the spacing gaps in both directions", () => {
+    for (const [spacing, gapX, gapY] of cases) {
+      const tbDoc = withSpacing(spacing, "TB");
+      const tbRoot = rootOf(tbDoc);
+      const tb = addChild(tbDoc, tbRoot.id);
+      const tbLaid = autoLayout({ ...tb.doc, nodes: [...tb.doc.nodes].reverse() });
+      const tbParent = tbLaid.nodes.find((node) => node.id === tbRoot.id);
+      const tbChild = tbLaid.nodes.find((node) => node.id === tb.node.id);
+      expect(tbChild!.y - (tbParent!.y + tbParent!.height)).toBe(gapY);
+
+      const lrDoc = withSpacing(spacing, "LR");
+      const lrRoot = rootOf(lrDoc);
+      const lr = addChild(lrDoc, lrRoot.id);
+      const lrLaid = autoLayout(lr.doc);
+      const lrParent = lrLaid.nodes.find((node) => node.id === lrRoot.id);
+      const lrChild = lrLaid.nodes.find((node) => node.id === lr.node.id);
+      expect(lrChild!.x - (lrParent!.x + lrParent!.width)).toBe(gapX);
+    }
+  });
+
+  it("adds a free block below the document with the spacing gapY", () => {
+    for (const [spacing, , gapY] of cases) {
+      const doc = withSpacing(spacing, "TB");
+      const bounds = {
+        maxY: rootOf(doc).y + rootOf(doc).height,
+      };
+      const { doc: next } = addFreeNode(doc);
+      const free = next.nodes[next.nodes.length - 1] as DiagramNode;
+      expect(free.y).toBe(bounds.maxY + gapY);
+    }
+  });
+
+  it("setDiagramSpacing stores density and re-runs layout in one step", () => {
+    const doc = withSpacing("normal", "TB");
+    const root = rootOf(doc);
+    const added = addChild(doc, root.id);
+    const normalChild = findNode(added.doc, added.node.id) as DiagramNode;
+
+    const compact = setDiagramSpacing(added.doc, "compact");
+    expect(compact.spacing).toBe("compact");
+    const compactChild = findNode(compact, added.node.id) as DiagramNode;
+    expect(compactChild.y).toBeLessThan(normalChild.y);
+    expect(compactChild.y - (rootOf(compact).y + rootOf(compact).height)).toBe(36);
+
+    const relaxed = setDiagramSpacing(compact, "relaxed");
+    expect(relaxed.spacing).toBe("relaxed");
+    const relaxedChild = findNode(relaxed, added.node.id) as DiagramNode;
+    expect(relaxedChild.y - (rootOf(relaxed).y + rootOf(relaxed).height)).toBe(
+      104,
+    );
+
+    // Same spacing is a no-op, so undo history never collects empty steps.
+    expect(setDiagramSpacing(relaxed, "relaxed")).toBe(relaxed);
   });
 });

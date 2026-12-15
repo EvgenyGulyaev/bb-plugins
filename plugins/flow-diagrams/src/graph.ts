@@ -1,6 +1,7 @@
 import {
   type DiagramDirection,
   type DiagramDocument,
+  type DiagramSpacing,
   type DiagramEdge,
   type DiagramNode,
   type NodeColor,
@@ -20,6 +21,28 @@ export const NODE_SIZES: Record<NodeKind, { width: number; height: number }> = {
 export const GAP_X = 56;
 /** Vertical gap between a parent and its children / between layers. */
 export const GAP_Y = 72;
+
+export interface SpacingGaps {
+  gapX: number;
+  gapY: number;
+}
+
+/**
+ * Gap presets. `normal` keeps the historical 56×72 so existing documents lay
+ * out exactly as before, `compact` ≈ halves it while still fitting arrowheads
+ * and the `+` badge, `relaxed` roughly 1.5×.
+ */
+export const SPACING_GAPS: Record<DiagramSpacing, SpacingGaps> = {
+  compact: { gapX: 28, gapY: 36 },
+  normal: { gapX: GAP_X, gapY: GAP_Y },
+  relaxed: { gapX: 84, gapY: 104 },
+};
+
+/** Gaps for a stored spacing, tolerant of documents saved before the field. */
+export function gapsFor(spacing?: DiagramSpacing): SpacingGaps {
+  return SPACING_GAPS[spacing ?? "normal"];
+}
+
 /** Drag snapping step when Alt is not held. */
 export const GRID_SIZE = 12;
 
@@ -103,6 +126,7 @@ export function createDefaultDiagram(
     edges: [],
     folderId: null,
     notes: "",
+    spacing: "normal",
     createdAt: now,
     updatedAt: now,
   };
@@ -153,13 +177,17 @@ interface Span {
   height: number;
 }
 
-function groupSpan(nodes: DiagramNode[], direction: DiagramDirection): Span {
+function groupSpan(
+  nodes: DiagramNode[],
+  direction: DiagramDirection,
+  gaps: SpacingGaps,
+): Span {
   if (nodes.length === 0) return { width: 0, height: 0 };
   if (direction === "TB") {
     return {
       width:
         nodes.reduce((sum, node) => sum + node.width, 0) +
-        GAP_X * (nodes.length - 1),
+        gaps.gapX * (nodes.length - 1),
       height: Math.max(...nodes.map((node) => node.height)),
     };
   }
@@ -167,7 +195,7 @@ function groupSpan(nodes: DiagramNode[], direction: DiagramDirection): Span {
     width: Math.max(...nodes.map((node) => node.width)),
     height:
       nodes.reduce((sum, node) => sum + node.height, 0) +
-      GAP_Y * (nodes.length - 1),
+      gaps.gapY * (nodes.length - 1),
   };
 }
 
@@ -178,20 +206,21 @@ function groupSpan(nodes: DiagramNode[], direction: DiagramDirection): Span {
 function siblingOffsets(
   nodes: DiagramNode[],
   direction: DiagramDirection,
+  gaps: SpacingGaps,
 ): Array<{ x: number; y: number }> {
-  const span = groupSpan(nodes, direction);
+  const span = groupSpan(nodes, direction, gaps);
   if (direction === "TB") {
     let cursor = -span.width / 2;
     return nodes.map((node) => {
       const x = cursor;
-      cursor += node.width + GAP_X;
+      cursor += node.width + gaps.gapX;
       return { x, y: 0 };
     });
   }
   let cursor = -span.height / 2;
   return nodes.map((node) => {
     const y = cursor;
-    cursor += node.height + GAP_Y;
+    cursor += node.height + gaps.gapY;
     return { x: 0, y };
   });
 }
@@ -205,12 +234,13 @@ function placeOnAxis(
   parent: DiagramNode,
   child: DiagramNode,
   direction: DiagramDirection,
+  gaps: SpacingGaps,
 ): void {
   if (direction === "TB") {
     child.x = parent.x + parent.width / 2 - child.width / 2;
-    child.y = parent.y + parent.height + GAP_Y;
+    child.y = parent.y + parent.height + gaps.gapY;
   } else {
-    child.x = parent.x + parent.width + GAP_X;
+    child.x = parent.x + parent.width + gaps.gapX;
     child.y = parent.y + parent.height / 2 - child.height / 2;
   }
 }
@@ -219,6 +249,7 @@ function avoidCollisions(
   nodes: DiagramNode[],
   placed: DiagramNode,
   direction: DiagramDirection,
+  gaps: SpacingGaps,
 ): void {
   for (let attempt = 0; attempt < MAX_PLACEMENT_TRIES; attempt += 1) {
     const hit = nodes.find(
@@ -226,9 +257,9 @@ function avoidCollisions(
     );
     if (hit === undefined) return;
     if (direction === "TB") {
-      placed.y = hit.y + hit.height + GAP_Y;
+      placed.y = hit.y + hit.height + gaps.gapY;
     } else {
-      placed.x = hit.x + hit.width + GAP_X;
+      placed.x = hit.x + hit.width + gaps.gapX;
     }
   }
 }
@@ -262,6 +293,7 @@ export function addChildNode(
   if (parent === undefined) return null;
 
   const direction = doc.direction;
+  const gaps = gapsFor(doc.spacing);
   const next = cloneDocument(doc);
   const nextParent = findNode(next, parentId) as DiagramNode;
   const kind = opts.kind ?? "process";
@@ -285,10 +317,10 @@ export function addChildNode(
   };
 
   if (siblings.length === 0) {
-    placeOnAxis(nextParent, child, direction);
+    placeOnAxis(nextParent, child, direction, gaps);
   } else {
     const group = [...autoSiblings, child];
-    const offsets = siblingOffsets(group, direction);
+    const offsets = siblingOffsets(group, direction, gaps);
     // Seed every sibling and the parent itself so no subtree shift can move
     // them a second time (shared joins) or shift the parent mid-layout (cycle).
     const shifted = new Set<string>([parentId, ...group.map((node) => node.id)]);
@@ -297,10 +329,10 @@ export function addChildNode(
       const targetX =
         direction === "TB"
           ? nextParent.x + nextParent.width / 2 + offset.x
-          : nextParent.x + nextParent.width + GAP_X;
+          : nextParent.x + nextParent.width + gaps.gapX;
       const targetY =
         direction === "TB"
-          ? nextParent.y + nextParent.height + GAP_Y
+          ? nextParent.y + nextParent.height + gaps.gapY
           : nextParent.y + nextParent.height / 2 + offset.y;
       if (node.id === child.id) {
         node.x = targetX;
@@ -320,7 +352,7 @@ export function addChildNode(
     });
   }
 
-  avoidCollisions(next.nodes, child, direction);
+  avoidCollisions(next.nodes, child, direction, gaps);
 
   const edge: DiagramEdge = {
     id: newId("edge"),
@@ -350,13 +382,14 @@ export function addFreeNode(
   const kind = opts.kind ?? "process";
   const size = dimensionsFor(kind);
   const bounds = documentBounds(next);
+  const gaps = gapsFor(doc.spacing);
   const node: DiagramNode = {
     id: newId("node"),
     text: opts.text ?? "Новый блок",
     kind,
     color: opts.color ?? "default",
     x: opts.x ?? bounds.minX,
-    y: opts.y ?? bounds.maxY + GAP_Y,
+    y: opts.y ?? bounds.maxY + gaps.gapY,
     width: size.width,
     height: size.height,
     manualPosition: true,
@@ -550,6 +583,7 @@ function adjacency(doc: DiagramDocument): {
 export function autoLayout(doc: DiagramDocument): DiagramDocument {
   const next = cloneDocument(doc);
   if (next.nodes.length === 0) return next;
+  const gaps = gapsFor(next.spacing);
   const { children, indegree } = adjacency(next);
 
   // Canonical sizes first: groupSpan must measure the sizes layout will use.
@@ -665,7 +699,7 @@ export function autoLayout(doc: DiagramDocument): DiagramDocument {
       const rows = layerIndexes.map(
         (layer) => layers.get(layer) as DiagramNode[],
       );
-      const spans = rows.map((row) => groupSpan(row, "TB"));
+      const spans = rows.map((row) => groupSpan(row, "TB", gaps));
       const componentWidth = Math.max(...spans.map((span) => span.width), 0);
       let y = 0;
       rows.forEach((row, index) => {
@@ -676,16 +710,16 @@ export function autoLayout(doc: DiagramDocument): DiagramDocument {
           node.x = x;
           node.y = y;
           node.manualPosition = false;
-          x += node.width + GAP_X;
+          x += node.width + gaps.gapX;
         }
-        y += (span.height || 0) + GAP_Y;
+        y += (span.height || 0) + gaps.gapY;
       });
-      cursor += componentWidth + GAP_X * 2;
+      cursor += componentWidth + gaps.gapX * 2;
     } else {
       const columns = layerIndexes.map(
         (layer) => layers.get(layer) as DiagramNode[],
       );
-      const spans = columns.map((column) => groupSpan(column, "LR"));
+      const spans = columns.map((column) => groupSpan(column, "LR", gaps));
       const componentHeight = Math.max(...spans.map((span) => span.height), 0);
       let x = 0;
       columns.forEach((column, index) => {
@@ -696,15 +730,27 @@ export function autoLayout(doc: DiagramDocument): DiagramDocument {
           node.x = x;
           node.y = y;
           node.manualPosition = false;
-          y += node.height + GAP_Y;
+          y += node.height + gaps.gapY;
         }
-        x += (span.width || 0) + GAP_X;
+        x += (span.width || 0) + gaps.gapX;
       });
-      cursor += componentHeight + GAP_Y * 2;
+      cursor += componentHeight + gaps.gapY * 2;
     }
   }
 
   return touch(next);
+}
+
+/**
+ * Changes block density and re-runs layout, so one click compresses (or
+ * expands) the current diagram and a single `Undo` brings both back.
+ */
+export function setDiagramSpacing(
+  doc: DiagramDocument,
+  spacing: DiagramSpacing,
+): DiagramDocument {
+  if (doc.spacing === spacing) return doc;
+  return autoLayout({ ...doc, spacing });
 }
 
 /**

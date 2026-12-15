@@ -45,6 +45,7 @@ function makeDoc(overrides: Partial<DiagramDocument> = {}): DiagramDocument {
     ],
     folderId: null,
     notes: "",
+    spacing: "normal",
     createdAt: 1,
     updatedAt: 2,
     ...overrides,

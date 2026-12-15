@@ -594,7 +594,12 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
               <div
                 key={node.id}
                 className="group absolute"
-                style={nodeStyle(viewNode)}
+                style={{
+                  ...nodeStyle(viewNode),
+                  // Compact spacing packs blocks close: the hovered/selected one
+                  // must own the top layer so its `+` badge is never buried.
+                  zIndex: isSelected || hoveredNodeId === node.id ? 20 : 10,
+                }}
                 onPointerDown={(event) => nodePointerDown(event, viewNode)}
                 onPointerMove={nodePointerMove}
                 onPointerUp={(event) => finishNodePointer(event, true)}

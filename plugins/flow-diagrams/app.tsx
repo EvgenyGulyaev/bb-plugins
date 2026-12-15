@@ -22,6 +22,7 @@ import {
   deleteNode,
   moveNode,
   newDiagramId,
+  setDiagramSpacing,
   updateEdge,
   updateNode,
 } from "./src/graph.ts";
@@ -37,6 +38,7 @@ import {
 import {
   type DiagramDocument,
   type DiagramFolder,
+  type DiagramSpacing,
   type DiagramSummary,
   type NoteDocument,
   type NoteSummary,
@@ -67,6 +69,40 @@ const HISTORY_LIMIT = 50;
 const AUTOSAVE_DELAY_MS = 700;
 const REMOTE_RELOAD_GUARD_MS = 1_500;
 const DELETE_CONFIRM_MS = 4_000;
+
+const SPACING_LABELS: Record<DiagramSpacing, string> = {
+  compact: "Плотно",
+  normal: "Обычно",
+  relaxed: "Свободно",
+};
+
+const SPACING_SIZES: Record<DiagramSpacing, string> = {
+  compact: "28×36",
+  normal: "56×72",
+  relaxed: "84×104",
+};
+
+const SPACING_ICONS: Record<DiagramSpacing, IconName> = {
+  compact: "FoldVertical",
+  normal: "SlidersHorizontal",
+  relaxed: "UnfoldVertical",
+};
+
+/** One click from the default immediately compresses the diagram. */
+const NEXT_SPACING: Record<DiagramSpacing, DiagramSpacing> = {
+  normal: "compact",
+  compact: "relaxed",
+  relaxed: "normal",
+};
+
+function nextSpacing(current: DiagramSpacing): DiagramSpacing {
+  return NEXT_SPACING[current] ?? "normal";
+}
+
+function spacingTooltip(current: DiagramSpacing): string {
+  const next = nextSpacing(current);
+  return `Интервал между блоками: ${SPACING_LABELS[current]} (${SPACING_SIZES[current]} px). Нажмите для «${SPACING_LABELS[next]}»`;
+}
 
 interface EditorState {
   doc: DiagramDocument;
@@ -2674,6 +2710,28 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
               >
                 <Icon name="LayoutGrid" className="size-4" />
                 <span className="hidden md:inline">Разложить</span>
+              </Button>
+            </ActionTooltip>
+            <ActionTooltip label={spacingTooltip(doc?.spacing ?? "normal")}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() =>
+                  mutate((current) =>
+                    setDiagramSpacing(current, nextSpacing(current.spacing)),
+                  )
+                }
+                disabled={doc === null}
+                aria-label={`Интервал между блоками: ${SPACING_LABELS[doc?.spacing ?? "normal"]}`}
+              >
+                <Icon
+                  name={SPACING_ICONS[doc?.spacing ?? "normal"]}
+                  className="size-4"
+                />
+                <span className="hidden md:inline">
+                  {SPACING_LABELS[doc?.spacing ?? "normal"]}
+                </span>
               </Button>
             </ActionTooltip>
             <ActionTooltip label="Открыть или скрыть заметки Markdown">

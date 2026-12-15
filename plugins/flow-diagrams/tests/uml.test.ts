@@ -46,6 +46,7 @@ function makeDoc(
     edges,
     folderId: null,
     notes: "",
+    spacing: "normal",
     createdAt: 1,
     updatedAt: 2,
   };
@@ -616,5 +617,43 @@ describe("JSON export/import", () => {
       }),
     );
     expect(dangling.edges).toEqual([]);
+  });
+});
+
+describe("diagram spacing in JSON", () => {
+  it("round-trips every spacing value", () => {
+    const doc = makeDoc(
+      [
+        ["a", "Старт", "terminal"],
+        ["b", "Работа", "process"],
+      ],
+      [["a", "b"]],
+    );
+    for (const spacing of ["compact", "normal", "relaxed"] as const) {
+      const parsed = parseDiagramJson(
+        exportDiagramJson({ ...doc, spacing }),
+      );
+      expect(parsed.spacing).toBe(spacing);
+    }
+  });
+
+  it("defaults a document without spacing to normal", () => {
+    const parsed = parseDiagramJson(
+      JSON.stringify({
+        id: "diag_legacy_spacing",
+        title: "Старая",
+        direction: "TB",
+        nodes: [{ id: "a", text: "A", x: 0, y: 0, width: 180, height: 64 }],
+        edges: [],
+      }),
+    );
+    expect(parsed.spacing).toBe("normal");
+  });
+
+  it("rejects an unknown spacing instead of coercing it", () => {
+    const doc = makeDoc([["a", "Старт", "terminal"]], []);
+    expect(() =>
+      parseDiagramJson(exportDiagramJson({ ...doc, spacing: "huge" as never })),
+    ).toThrow(/spacing/u);
   });
 });

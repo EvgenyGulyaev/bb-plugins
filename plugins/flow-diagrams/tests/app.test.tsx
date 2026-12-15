@@ -1610,6 +1610,64 @@ describe("top title editing", () => {
   });
 });
 
+describe("block spacing", () => {
+  function spacingButton(mounted: Mounted, label: string): HTMLElement {
+    return mounted.slot.getByLabelText(`Интервал между блоками: ${label}`);
+  }
+
+  it("cycles Обычно → Плотно → Свободно → Обычно and persists the density", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    fireEvent.click(
+      await mounted.slot.findByRole("button", { name: "Добавить ветку" }),
+    );
+    const child = await mounted.slot.findByRole("button", {
+      name: "Блок: Новый блок",
+    });
+    const normalTop = Number.parseFloat(child.style.top);
+    expect(normalTop).toBeGreaterThan(0);
+
+    fireEvent.click(spacingButton(mounted, "Обычно"));
+    const compact = await mounted.slot.findByRole("button", {
+      name: "Блок: Новый блок",
+    });
+    const compactTop = Number.parseFloat(compact.style.top);
+    expect(compactTop).toBeLessThan(normalTop);
+    expect(spacingButton(mounted, "Плотно")).toBeTruthy();
+
+    fireEvent.click(spacingButton(mounted, "Плотно"));
+    expect(spacingButton(mounted, "Свободно")).toBeTruthy();
+    const relaxed = await mounted.slot.findByRole("button", {
+      name: "Блок: Новый блок",
+    });
+    expect(Number.parseFloat(relaxed.style.top)).toBeGreaterThan(compactTop);
+
+    fireEvent.click(spacingButton(mounted, "Свободно"));
+    expect(spacingButton(mounted, "Обычно")).toBeTruthy();
+
+    // One Undo reverts both the density and the positions it produced.
+    fireEvent.click(spacingButton(mounted, "Обычно"));
+    expect(spacingButton(mounted, "Плотно")).toBeTruthy();
+    fireEvent.click(await mounted.slot.findByLabelText("Отменить (⌘Z)"));
+    await waitFor(() => {
+      expect(spacingButton(mounted, "Обычно")).toBeTruthy();
+    });
+    expect(
+      Number.parseFloat(
+        mounted.slot.getByRole("button", { name: "Блок: Новый блок" }).style
+          .top,
+      ),
+    ).toBe(normalTop);
+
+    // The chosen density reaches `diagrams_save`.
+    fireEvent.click(spacingButton(mounted, "Обычно"));
+    mounted.slot.lifecycle.unmount();
+    await waitFor(() => {
+      expect(mounted.saves.at(-1)?.spacing).toBe("compact");
+    });
+  });
+});
+
 describe("collapsible left and right panels", () => {
   const asideLabel = "Список диаграмм и папок";
 

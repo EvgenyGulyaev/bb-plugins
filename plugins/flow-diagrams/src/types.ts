@@ -23,6 +23,11 @@ export const nodeKindSchema = z.enum(NODE_KINDS);
 export const nodeColorSchema = z.enum(NODE_COLORS);
 export const diagramDirectionSchema = z.enum(DIAGRAM_DIRECTIONS);
 
+/** Block density: how much air auto-layout leaves between blocks. */
+export const DIAGRAM_SPACINGS = ["compact", "normal", "relaxed"] as const;
+export type DiagramSpacing = (typeof DIAGRAM_SPACINGS)[number];
+export const diagramSpacingSchema = z.enum(DIAGRAM_SPACINGS);
+
 export const diagramNodeSchema = z
   .object({
     id: z.string().min(1).max(80),
@@ -92,6 +97,8 @@ export const diagramDocumentSchema = z
     // Defaults keep documents stored before V2 parseable.
     folderId: z.string().min(1).max(80).nullable().optional().default(null),
     notes: z.string().max(MAX_NOTES_LENGTH).optional().default(""),
+    // Added after V2: old documents parse as the previous 56×72 spacing.
+    spacing: diagramSpacingSchema.optional().default("normal"),
     createdAt: z.number().int().nonnegative(),
     updatedAt: z.number().int().nonnegative(),
   })

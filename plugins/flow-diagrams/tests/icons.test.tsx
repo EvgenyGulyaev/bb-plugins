@@ -52,6 +52,22 @@ describe("icon set", () => {
     }
   });
 
+  it("bundles the spacing glyphs", () => {
+    for (const name of [
+      "FoldVertical",
+      "SlidersHorizontal",
+      "UnfoldVertical",
+    ] as const) {
+      const { container, unmount } = render(<Icon name={name} />);
+      const svg = container.querySelector(`svg[data-icon="${name}"]`);
+      expect(svg, `missing ${name}`).not.toBeNull();
+      expect(svg?.children.length, `empty drawing for ${name}`).toBeGreaterThan(
+        0,
+      );
+      unmount();
+    }
+  });
+
   it("marks decorative icons for accessibility and testability", () => {
     const { container } = render(<Icon name="Settings" />);
     const svg = container.querySelector("svg");
