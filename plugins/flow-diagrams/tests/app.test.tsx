@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import type { RenderedSlot } from "@get-bb/plugin-sdk/testing/app";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createDefaultDiagram } from "../src/graph.ts";
 import {
   type DiagramDocument,
@@ -43,6 +43,12 @@ beforeAll(() => {
 });
 
 afterEach(cleanup);
+
+// Panel open/closed state is persisted in localStorage; a clean slate per test
+// keeps one test's collapse from leaking into the next.
+beforeEach(() => {
+  window.localStorage.clear();
+});
 
 interface Mounted {
   slot: RenderedSlot;
@@ -1601,5 +1607,340 @@ describe("top title editing", () => {
     });
     await new Promise((resolve) => setTimeout(resolve, 800));
     expect(rpcCalls(mounted.slot, "diagrams_save")).toHaveLength(0);
+  });
+});
+
+describe("collapsible left and right panels", () => {
+  const asideLabel = "Список диаграмм и папок";
+
+  function setViewportWidth(width: number): () => void {
+    const original = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      writable: true,
+      value: width,
+    });
+    return () => {
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        writable: true,
+        value: original,
+      });
+    };
+  }
+
+  it("hides and restores the left panel from the diagram header", async () => {
+    const mounted = mount();
+    expect(await mounted.slot.findByLabelText(asideLabel)).toBeTruthy();
+
+    fireEvent.click(mounted.slot.getByLabelText("Скрыть левую панель"));
+    await waitFor(() => {
+      expect(mounted.slot.queryByLabelText(asideLabel)).toBeNull();
+    });
+
+    fireEvent.click(mounted.slot.getByLabelText("Показать левую панель"));
+    expect(await mounted.slot.findByLabelText(asideLabel)).toBeTruthy();
+
+    fireEvent.click(mounted.slot.getByLabelText("Свернуть левую панель"));
+    await waitFor(() => {
+      expect(mounted.slot.queryByLabelText(asideLabel)).toBeNull();
+    });
+  });
+
+  it("toggles the left panel while a standalone .md note is open", async () => {
+    const mounted = mount({ standaloneNotes: [NOTE] });
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+    );
+    expect(await mounted.slot.findByLabelText(asideLabel)).toBeTruthy();
+
+    fireEvent.click(mounted.slot.getByLabelText("Скрыть левую панель"));
+    await waitFor(() => {
+      expect(mounted.slot.queryByLabelText(asideLabel)).toBeNull();
+    });
+    // The note editor keeps the full width instead of losing it to the list.
+    expect(mounted.slot.getByLabelText("Текст заметки Markdown")).toBeTruthy();
+
+    fireEvent.click(mounted.slot.getByLabelText("Показать левую панель"));
+    expect(await mounted.slot.findByLabelText(asideLabel)).toBeTruthy();
+  });
+
+  it("reopens the last active right panel tab after collapsing", async () => {
+    const mounted = mount({ diagramNotes: "# План" });
+    await mounted.slot.findByLabelText("Открыть «Первая»");
+
+    fireEvent.click(mounted.slot.getByLabelText("Код UML"));
+    expect(await mounted.slot.findByText("UML Activity")).toBeTruthy();
+
+    fireEvent.click(mounted.slot.getByLabelText("Свернуть правую панель"));
+    await waitFor(() => {
+      expect(mounted.slot.queryByText("UML Activity")).toBeNull();
+    });
+
+    // Remembers `uml`, not the default `notes`.
+    fireEvent.click(mounted.slot.getByLabelText("Развернуть правую панель"));
+    expect(await mounted.slot.findByText("UML Activity")).toBeTruthy();
+
+    fireEvent.click(mounted.slot.getByLabelText("Заметки Markdown"));
+    const textarea = await mounted.slot.findByLabelText(
+      "Текст заметок в Markdown",
+    );
+    expect((textarea as HTMLTextAreaElement).value).toBe("# План");
+
+    fireEvent.click(mounted.slot.getByLabelText("Свернуть правую панель"));
+    await waitFor(() => {
+      expect(mounted.slot.queryByLabelText("Текст заметок в Markdown")).toBeNull();
+    });
+
+    // Now remembers `notes`.
+    fireEvent.click(mounted.slot.getByLabelText("Развернуть правую панель"));
+    expect(
+      await mounted.slot.findByLabelText("Текст заметок в Markdown"),
+    ).toBeTruthy();
+  });
+
+  it("persists both panels across a remount", async () => {
+    const first = mount({ diagramNotes: "# План" });
+    await first.slot.findByLabelText("Открыть «Первая»");
+    fireEvent.click(first.slot.getByLabelText("Код UML"));
+    expect(await first.slot.findByText("UML Activity")).toBeTruthy();
+
+    fireEvent.click(first.slot.getByLabelText("Скрыть левую панель"));
+    await waitFor(() => {
+      expect(first.slot.queryByLabelText(asideLabel)).toBeNull();
+      expect(window.localStorage.getItem("bb:flow-diagrams:left-open")).toBe("0");
+      expect(window.localStorage.getItem("bb:flow-diagrams:right-panel")).toBe(
+        "uml",
+      );
+    });
+    first.slot.lifecycle.unmount();
+
+    const second = mount({ diagramNotes: "# План" });
+    expect(second.slot.queryByLabelText(asideLabel)).toBeNull();
+    expect(await second.slot.findByText("UML Activity")).toBeTruthy();
+  });
+
+  it("opens the left panel as an overlay on narrow screens and closes it on Escape", async () => {
+    const restore = setViewportWidth(375);
+    try {
+      const mounted = mount();
+      expect(
+        await mounted.slot.findByLabelText("Название диаграммы"),
+      ).toBeTruthy();
+      expect(mounted.slot.queryByLabelText(asideLabel)).toBeNull();
+
+      fireEvent.click(mounted.slot.getByLabelText("Показать левую панель"));
+      const aside = await mounted.slot.findByLabelText(asideLabel);
+      expect(aside.className).toContain("fixed inset-y-0 left-0 z-40");
+
+      fireEvent.keyDown(window, { key: "Escape" });
+      await waitFor(() => {
+        expect(mounted.slot.queryByLabelText(asideLabel)).toBeNull();
+      });
+    } finally {
+      restore();
+    }
+  });
+
+  it("keeps the canvas selection when Escape closes the narrow left overlay", async () => {
+    const restore = setViewportWidth(375);
+    try {
+      const mounted = mount();
+      await mounted.slot.findByLabelText("Название диаграммы");
+      const node = await mounted.slot.findByRole("button", {
+        name: "Блок: Старт",
+      });
+      fireEvent.pointerDown(node, { button: 0, pointerId: 1 });
+      fireEvent.pointerUp(node, { button: 0, pointerId: 1 });
+      await waitFor(() => {
+        expect(node.getAttribute("aria-pressed")).toBe("true");
+      });
+
+      fireEvent.click(mounted.slot.getByLabelText("Показать левую панель"));
+      expect(await mounted.slot.findByLabelText(asideLabel)).toBeTruthy();
+
+      // Real presses target the focused element, not `window`.
+      fireEvent.keyDown(document.body, { key: "Escape" });
+      await waitFor(() => {
+        expect(mounted.slot.queryByLabelText(asideLabel)).toBeNull();
+      });
+      // The overlay claimed the key, so the canvas kept its selection.
+      expect(node.getAttribute("aria-pressed")).toBe("true");
+    } finally {
+      restore();
+    }
+  });
+
+  it("keeps the desktop left preference when a narrow overlay opens and closes", async () => {
+    window.localStorage.setItem("bb:flow-diagrams:left-open", "1");
+    const restore = setViewportWidth(375);
+    try {
+      const mounted = mount();
+      await mounted.slot.findByLabelText("Название диаграммы");
+      // The desktop `"1"` must not pop an overlay on a narrow screen.
+      expect(mounted.slot.queryByLabelText(asideLabel)).toBeNull();
+
+      fireEvent.click(mounted.slot.getByLabelText("Показать левую панель"));
+      expect(await mounted.slot.findByLabelText(asideLabel)).toBeTruthy();
+
+      fireEvent.click(mounted.slot.getByLabelText("Свернуть левую панель"));
+      await waitFor(() => {
+        expect(mounted.slot.queryByLabelText(asideLabel)).toBeNull();
+      });
+      // Closing a transient overlay never rewrites the desktop preference.
+      expect(window.localStorage.getItem("bb:flow-diagrams:left-open")).toBe("1");
+    } finally {
+      restore();
+    }
+  });
+
+  it("does not close the narrow left overlay while an inner UI owns Escape", async () => {
+    const restore = setViewportWidth(375);
+    try {
+      const mounted = mount({ folders: [FOLDER] });
+      await mounted.slot.findByLabelText("Название диаграммы");
+      fireEvent.click(mounted.slot.getByLabelText("Показать левую панель"));
+      expect(await mounted.slot.findByLabelText(asideLabel)).toBeTruthy();
+
+      // Open move menu: Escape dismisses the menu, not the overlay.
+      fireEvent.click(
+        mounted.slot.getByLabelText("Переместить «Первая» в папку"),
+      );
+      expect(
+        await mounted.slot.findByRole("menu", { name: /Папка для/ }),
+      ).toBeTruthy();
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(mounted.slot.queryByLabelText(asideLabel)).toBeTruthy();
+      expect(mounted.slot.queryByRole("menu", { name: /Папка для/ })).toBeNull();
+
+      // Open the storage modal: Escape must leave the overlay alone.
+      fireEvent.click(mounted.slot.getByLabelText("Настройки хранения"));
+      expect(
+        await mounted.slot.findByRole("dialog", {
+          name: "Настройки хранения диаграмм",
+        }),
+      ).toBeTruthy();
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(mounted.slot.queryByLabelText(asideLabel)).toBeTruthy();
+      fireEvent.click(mounted.slot.getByLabelText("Закрыть"));
+
+      // Inline rename owns Escape while it is active.
+      fireEvent.doubleClick(
+        mounted.slot.getByLabelText("Открыть «Первая»"),
+      );
+      const renameInput = await mounted.slot.findByLabelText(
+        "Новое название диаграммы «Первая»",
+      );
+      fireEvent.keyDown(renameInput, { key: "Escape" });
+      await waitFor(() => {
+        expect(
+          mounted.slot.queryByLabelText("Новое название диаграммы «Первая»"),
+        ).toBeNull();
+      });
+      expect(mounted.slot.queryByLabelText(asideLabel)).toBeTruthy();
+
+      // With no inner UI, a bare Escape does close the overlay.
+      fireEvent.keyDown(window, { key: "Escape" });
+      await waitFor(() => {
+        expect(mounted.slot.queryByLabelText(asideLabel)).toBeNull();
+      });
+    } finally {
+      restore();
+    }
+  });
+
+  it("clears sidebar-local UI when the left panel collapses", async () => {
+    const mounted = mount({ folders: [FOLDER] });
+    await mounted.slot.findByLabelText(asideLabel);
+
+    fireEvent.click(mounted.slot.getByLabelText("Создать папку"));
+    expect(
+      await mounted.slot.findByLabelText("Название новой папки"),
+    ).toBeTruthy();
+    fireEvent.click(
+      mounted.slot.getByLabelText("Переместить «Первая» в папку"),
+    );
+    expect(
+      await mounted.slot.findByRole("menu", { name: /Папка для/ }),
+    ).toBeTruthy();
+
+    fireEvent.click(mounted.slot.getByLabelText("Скрыть левую панель"));
+    await waitFor(() => {
+      expect(mounted.slot.queryByLabelText(asideLabel)).toBeNull();
+      expect(mounted.slot.queryByRole("menu", { name: /Папка для/ })).toBeNull();
+    });
+
+    fireEvent.click(mounted.slot.getByLabelText("Показать левую панель"));
+    await mounted.slot.findByLabelText(asideLabel);
+    // The pending rename/folder input did not survive the collapse.
+    expect(mounted.slot.queryByLabelText("Название новой папки")).toBeNull();
+  });
+
+  it("ignores background note reloads for the open narrow overlay", async () => {
+    const restore = setViewportWidth(375);
+    try {
+      const mounted = mount({ standaloneNotes: [NOTE] });
+      await mounted.slot.findByLabelText("Название диаграммы");
+      fireEvent.click(mounted.slot.getByLabelText("Показать левую панель"));
+      fireEvent.click(
+        await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+      );
+      await mounted.slot.findByLabelText("Текст заметки Markdown");
+      // A real user pick closes the overlay; reopen it to test `silent: true`.
+      fireEvent.click(mounted.slot.getByLabelText("Показать левую панель"));
+      expect(await mounted.slot.findByLabelText(asideLabel)).toBeTruthy();
+
+      // `openNote(..., { silent: true })` skips the remote-reload guard window.
+      await new Promise((resolve) => setTimeout(resolve, 1_600));
+      await mounted.slot.behavior.emitRealtime("diagrams-changed", {
+        action: "note-saved",
+        noteId: NOTE.id,
+        updatedAt: Date.now() + 10_000,
+      });
+
+      await waitFor(() => {
+        expect(rpcCalls(mounted.slot, "notes_get").length).toBeGreaterThan(1);
+      });
+      expect(mounted.slot.queryByLabelText(asideLabel)).toBeTruthy();
+    } finally {
+      restore();
+    }
+  });
+
+  it("falls back when storage throws and the stored right panel is invalid", async () => {
+    const restoreMatchMedia = stubMatchMedia(true);
+    const store = window.localStorage;
+    const getItem = Storage.prototype.getItem;
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.getItem = () => {
+      throw new Error("storage blocked");
+    };
+    Storage.prototype.setItem = () => {
+      throw new Error("storage blocked");
+    };
+    try {
+      const mounted = mount({ diagramNotes: "# План" });
+      // Invalid/unreadable value falls back to the desktop default.
+      expect(
+        await mounted.slot.findByLabelText("Текст заметок в Markdown"),
+      ).toBeTruthy();
+      expect(await mounted.slot.findByLabelText(asideLabel)).toBeTruthy();
+    } finally {
+      Storage.prototype.getItem = getItem;
+      Storage.prototype.setItem = setItem;
+      restoreMatchMedia();
+    }
+
+    // An invalid stored value is ignored rather than crashing the panel.
+    store.setItem("bb:flow-diagrams:right-panel", "bogus");
+    const restore = stubMatchMedia(true);
+    try {
+      const mounted = mount({ diagramNotes: "# План" });
+      expect(
+        await mounted.slot.findByLabelText("Текст заметок в Markdown"),
+      ).toBeTruthy();
+    } finally {
+      restore();
+    }
   });
 });

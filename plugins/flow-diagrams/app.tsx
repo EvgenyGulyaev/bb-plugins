@@ -163,6 +163,66 @@ function prefersDesktopPanel(): boolean {
   );
 }
 
+const LEFT_PANEL_STORAGE_KEY = "bb:flow-diagrams:left-open";
+const RIGHT_PANEL_STORAGE_KEY = "bb:flow-diagrams:right-panel";
+
+/** localStorage may be blocked (private mode, sandbox) — never throw. */
+function readStoredPanel(key: string): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredPanel(key: string, value: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Storage unavailable: the panel state simply stays in memory.
+  }
+}
+
+function readInitialLeftPanelOpen(): boolean {
+  // Only the desktop layout consumes this value, so the default is "open"
+  // regardless of the current viewport: a phone that later widens must show
+  // the sidebar instead of a stale persisted "0".
+  return readStoredPanel(LEFT_PANEL_STORAGE_KEY) !== "0";
+}
+
+function readInitialRightPanel(): RightPanel {
+  const stored = readStoredPanel(RIGHT_PANEL_STORAGE_KEY);
+  if (stored === "none" || stored === "notes" || stored === "uml") {
+    return stored;
+  }
+  return prefersDesktopPanel() ? "notes" : "none";
+}
+
+/** True below a breakpoint, where a panel turns into an overlay. */
+function useBelowBreakpoint(maxWidth: number): boolean {
+  const [below, setBelow] = useState<boolean>(
+    () => typeof window !== "undefined" && window.innerWidth < maxWidth,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const query =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia(`(max-width: ${maxWidth - 1}px)`)
+        : null;
+    const update = () => setBelow(window.innerWidth < maxWidth);
+    update();
+    query?.addEventListener?.("change", update);
+    window.addEventListener("resize", update);
+    return () => {
+      query?.removeEventListener?.("change", update);
+      window.removeEventListener("resize", update);
+    };
+  }, [maxWidth]);
+  return below;
+}
+
 /**
  * Plugin glyph: one rounded block forking into two parallel blocks. Drawn with
  * `currentColor` and explicit stroke width so it stays crisp at 16–20 px in
@@ -215,9 +275,22 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
   const [connectingFrom, setConnectingFrom] = useState<string | null>(null);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
   const [error, setError] = useState<string | null>(null);
-  const [rightPanel, setRightPanel] = useState<RightPanel>(() =>
-    prefersDesktopPanel() ? "notes" : "none",
+  const narrowViewport = useBelowBreakpoint(640);
+  const compactRightPanel = useBelowBreakpoint(768);
+
+  // Desktop layout preferences persist; narrow-screen overlays are transient so
+  // a tap on a phone never overwrites the desktop choice (and vice versa).
+  const [desktopRightPanel, setDesktopRightPanel] =
+    useState<RightPanel>(readInitialRightPanel);
+  const [narrowRightPanelState, setNarrowRightPanelState] =
+    useState<RightPanel>("none");
+  const [lastRightPanel, setLastRightPanel] = useState<"notes" | "uml">(() =>
+    desktopRightPanel === "uml" ? "uml" : "notes",
   );
+  const [desktopLeftPanelOpen, setDesktopLeftPanelOpen] = useState<boolean>(
+    readInitialLeftPanelOpen,
+  );
+  const [narrowLeftPanelOpen, setNarrowLeftPanelOpen] = useState(false);
   const [notesMode, setNotesMode] = useState<NotesMode>("edit");
   const [exportOpen, setExportOpen] = useState(false);
   const [savePayload, setSavePayload] = useState<ExportPayload | null>(null);
@@ -253,6 +326,119 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
   const doc = editor?.doc ?? null;
   const docRef = useRef<DiagramDocument | null>(null);
   docRef.current = doc;
+
+  const leftPanelOpen = narrowViewport
+    ? narrowLeftPanelOpen
+    : desktopLeftPanelOpen;
+  const rightPanel: RightPanel = compactRightPanel
+    ? narrowRightPanelState
+    : desktopRightPanel;
+
+  const setLeftPanelOpen = useCallback(
+    (open: boolean) => {
+      if (narrowViewport) {
+        setNarrowLeftPanelOpen(open);
+        // Two backdropped overlays must never stack on a narrow screen.
+        if (open) setNarrowRightPanelState("none");
+        return;
+      }
+      setDesktopLeftPanelOpen(open);
+    },
+    [narrowViewport],
+  );
+
+  const setRightPanel = useCallback(
+    (next: RightPanel) => {
+      if (compactRightPanel) {
+        setNarrowRightPanelState(next);
+        if (next !== "none") setNarrowLeftPanelOpen(false);
+        return;
+      }
+      setDesktopRightPanel(next);
+    },
+    [compactRightPanel],
+  );
+
+  const openRightPanel = useCallback(
+    (next: RightPanel) => {
+      setRightPanel(next);
+      if (next !== "none") setLastRightPanel(next);
+    },
+    [setRightPanel],
+  );
+
+  const toggleRightPanel = useCallback(() => {
+    setRightPanel(rightPanel === "none" ? lastRightPanel : "none");
+  }, [rightPanel, lastRightPanel, setRightPanel]);
+
+  // Only the desktop preference is persisted; overlays stay in memory and a
+  // narrow-screen mount never rewrites the saved desktop layout.
+  useEffect(() => {
+    if (narrowViewport) return;
+    writeStoredPanel(LEFT_PANEL_STORAGE_KEY, desktopLeftPanelOpen ? "1" : "0");
+  }, [narrowViewport, desktopLeftPanelOpen]);
+
+  useEffect(() => {
+    if (compactRightPanel) return;
+    writeStoredPanel(RIGHT_PANEL_STORAGE_KEY, desktopRightPanel);
+  }, [compactRightPanel, desktopRightPanel]);
+
+  // Shrinking the window must never leave a backdrop stuck open.
+  useEffect(() => {
+    if (narrowViewport) setNarrowLeftPanelOpen(false);
+  }, [narrowViewport]);
+
+  useEffect(() => {
+    if (compactRightPanel) setNarrowRightPanelState("none");
+  }, [compactRightPanel]);
+
+  // A bare `Escape` closes the narrow left overlay, but never while an inner
+  // UI (modal, rename, move menu, folder input) owns the key.
+  useEffect(() => {
+    if (!narrowViewport || !leftPanelOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (
+        storageModalOpen ||
+        savePayload !== null ||
+        exportOpen ||
+        moveMenuFor !== null ||
+        renamingRow !== null ||
+        renamingFolderId !== null ||
+        creatingFolder
+      ) {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (
+        target !== null &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      // Claim the key so the same press cannot also reset the canvas.
+      event.preventDefault();
+      setLeftPanelOpen(false);
+    };
+    // Capture phase: the canvas bubble listener mounts first and would clear
+    // the selection before this handler gets to claim the key.
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [
+    narrowViewport,
+    leftPanelOpen,
+    storageModalOpen,
+    savePayload,
+    exportOpen,
+    moveMenuFor,
+    renamingRow,
+    renamingFolderId,
+    creatingFolder,
+    setLeftPanelOpen,
+  ]);
+
   const lastSavedDocRef = useRef<DiagramDocument | null>(null);
   const dirtyRef = useRef(false);
   const loadSeqRef = useRef(0);
@@ -328,6 +514,21 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
   );
 
   useEffect(() => cancelDeferredRowOpen, [cancelDeferredRowOpen]);
+
+  // Collapsing the list must drop every sidebar-local UI, so a hidden rename
+  // input or move menu can never keep `Escape` (and the overlay) hostage.
+  useEffect(() => {
+    if (leftPanelOpen) return;
+    cancelDeferredRowOpen();
+    setMoveMenuFor(null);
+    setMoveMenuAnchor(null);
+    setRenamingRow(null);
+    setRenamingFolderId(null);
+    setCreatingFolder(false);
+    setNewFolderParentId(null);
+    setPendingDeleteFolderId(null);
+    setPendingDeleteNoteId(null);
+  }, [leftPanelOpen, cancelDeferredRowOpen]);
 
   useEffect(() => {
     if (doc === null) {
@@ -504,6 +705,8 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
         setEditor({ doc: result.diagram, past: [], future: [] });
         // Background realtime loads must not close an open standalone note.
         if (options.silent !== true) closeActiveNote();
+        // Narrow screens show the list as an overlay: picking a row closes it.
+        if (options.silent !== true && narrowViewport) setLeftPanelOpen(false);
         clearSelection();
         setPendingDeleteId(null);
         setMoveMenuFor(null);
@@ -524,6 +727,8 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
       closeActiveNote,
       navigate,
       report,
+      narrowViewport,
+      setLeftPanelOpen,
     ],
   );
 
@@ -898,6 +1103,8 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
         setEditor({ doc: saved.diagram, past: [], future: [] });
         clearSelection();
         updateSaveStatus("saved");
+        // Reveal the new diagram instead of leaving it behind the overlay.
+        if (narrowViewport) setLeftPanelOpen(false);
         navigate.toPluginPanel(PANEL_PATH, { subPath: saved.diagram.id });
       } catch (cause) {
         report(cause);
@@ -912,6 +1119,8 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
       updateSaveStatus,
       navigate,
       report,
+      narrowViewport,
+      setLeftPanelOpen,
     ],
   );
 
@@ -1131,11 +1340,13 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
         setNoteSaveStatus("saved");
         setActiveNote(result.note);
         setPendingDeleteNoteId(null);
+        // Background realtime reloads must not close the open list overlay.
+        if (options.silent !== true && narrowViewport) setLeftPanelOpen(false);
       } catch (cause) {
         if (options.silent !== true) report(cause);
       }
     },
-    [flushAll, rpc, clearNoteDebounce, report],
+    [flushAll, rpc, clearNoteDebounce, report, narrowViewport, setLeftPanelOpen],
   );
 
   const createNote = useCallback(
@@ -1158,11 +1369,13 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
         noteDirtyRef.current = false;
         setNoteSaveStatus("saved");
         setActiveNote(saved.note);
+        // Reveal the new note instead of leaving it behind the overlay.
+        if (narrowViewport) setLeftPanelOpen(false);
       } catch (cause) {
         report(cause);
       }
     },
-    [flushAll, rpc, report],
+    [flushAll, rpc, report, narrowViewport, setLeftPanelOpen],
   );
 
   const updateNote = useCallback(
@@ -1319,6 +1532,8 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
         return;
       }
       if (event.key === "Escape") {
+        // A closer UI (e.g. the narrow left overlay) already claimed the key.
+        if (event.defaultPrevented) return;
         clearSelection();
         setExportOpen(false);
         setPendingDeleteId(null);
@@ -2098,125 +2313,167 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
 
   return (
     <div className="flex h-full min-h-0 w-full bg-background">
-      <aside
-        className="hidden shrink-0 flex-col border-r border-border bg-muted/20 sm:flex"
-        style={{ width: 250 }}
-        aria-label="Список диаграмм и папок"
-      >
-        <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
-          <span className="text-sm font-medium">Диаграммы</span>
-          <div className="flex items-center gap-1">
-            <ActionTooltip label="Создать папку">
-              <button
-                type="button"
-                onClick={() => {
-                  setCreatingFolder(true);
-                  setNewFolderName("");
-                  setNewFolderParentId(null);
-                }}
-                aria-label="Создать папку"
-                className="grid size-7 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
-              >
-                <Icon name="FolderPlus" className="size-4" />
-              </button>
-            </ActionTooltip>
-            <ActionTooltip label="Создать диаграмму в корне списка">
-              <button
-                type="button"
-                onClick={() => void createDiagram(null)}
-                aria-label="Новая диаграмма"
-                className="grid size-7 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
-              >
-                <Icon name="Plus" className="size-4" />
-              </button>
-            </ActionTooltip>
-            <ActionTooltip label="Создать заметку .md в корне списка">
-              <button
-                type="button"
-                onClick={() => void createNote(null)}
-                aria-label="Новая заметка .md"
-                className="grid size-7 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
-              >
-                <Icon name="FileText" className="size-4" />
-              </button>
-            </ActionTooltip>
-          </div>
-        </div>
-
-        <div
-          className="min-h-0 flex-1 overflow-auto p-2"
-          onDragOver={(event) => event.preventDefault()}
-          onDrop={(event) => {
-            const diagramId = event.dataTransfer.getData("text/flow-diagram");
-            const noteId = event.dataTransfer.getData("text/flow-note");
-            if (diagramId !== "") void moveDiagram(diagramId, null);
-            else if (noteId !== "") void moveNote(noteId, null);
-          }}
-        >
-          {creatingFolder && newFolderParentId === null
-            ? renderCreateFolderInput(null)
-            : null}
-
-          <div className="mb-1 flex items-center gap-1 px-1 text-[11px] uppercase tracking-wide text-muted-foreground">
-            <Icon name="Inbox" className="size-3.5" />
-            Без папки
-          </div>
-          <ul className="flex flex-col gap-1">
-            {rootDiagrams.length + rootNotes.length === 0 ? (
-              <li className="px-2 pb-2 text-xs text-muted-foreground">
-                Перетащите сюда диаграмму или заметку .md, либо создайте новую.
-              </li>
-            ) : (
-              <>
-                {rootDiagrams.map(renderDiagramRow)}
-                {rootNotes.map(renderNoteRow)}
-              </>
-            )}
-          </ul>
-
-          <ul className="mt-3 flex flex-col gap-1">
-            {levelOneFolders.map((folder) => renderFolderBlock(folder, 0))}
-          </ul>
-        </div>
-
-        <div className="flex flex-col gap-1.5 border-t border-border p-2">
-          <ActionTooltip
-            label={`Настроить папку хранения диаграмм и .md файлов${
-              storageState?.resolvedStorageDir
-                ? ` (сейчас: ${storageState.resolvedStorageDir})`
-                : " (сейчас: встроенная база BB)"
-            }`}
+      {leftPanelOpen ? (
+        <>
+          <div
+            className="fixed inset-0 z-30 bg-black/30 sm:hidden"
+            onClick={() => setLeftPanelOpen(false)}
+            aria-hidden="true"
+          />
+          <aside
+            className="fixed inset-y-0 left-0 z-40 flex shrink-0 flex-col border-r border-border bg-card shadow-xl sm:static sm:z-auto sm:bg-muted/20 sm:shadow-none"
+            style={{ width: 250, maxWidth: "100vw" }}
+            aria-label="Список диаграмм и папок"
           >
-            <button
-              type="button"
-              onClick={() => setStorageModalOpen(true)}
-              aria-label="Настройки хранения"
-              className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
-            >
-              <Icon name="Settings" className="size-3.5 shrink-0" />
-              <span className="min-w-0 flex-1 truncate">{storageLabel}</span>
-              <Icon name="ChevronRight" className="size-3.5 shrink-0" />
-            </button>
-          </ActionTooltip>
-          <ActionTooltip label="Импортировать диаграмму из файла .flow.json">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="w-full"
-              onClick={() => fileInputRef.current?.click()}
-            >
-              <Icon name="Upload" className="size-4" />
-              Импорт JSON
-            </Button>
-          </ActionTooltip>
-        </div>
-      </aside>
+          <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
+            <span className="text-sm font-medium">Диаграммы</span>
+            <div className="flex items-center gap-1">
+              <ActionTooltip label="Свернуть левую панель">
+                <button
+                  type="button"
+                  onClick={() => setLeftPanelOpen(false)}
+                  aria-label="Свернуть левую панель"
+                  className="grid size-7 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  <Icon name="PanelLeftClose" className="size-4" />
+                </button>
+              </ActionTooltip>
+              <ActionTooltip label="Создать папку">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCreatingFolder(true);
+                    setNewFolderName("");
+                    setNewFolderParentId(null);
+                  }}
+                  aria-label="Создать папку"
+                  className="grid size-7 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  <Icon name="FolderPlus" className="size-4" />
+                </button>
+              </ActionTooltip>
+              <ActionTooltip label="Создать диаграмму в корне списка">
+                <button
+                  type="button"
+                  onClick={() => void createDiagram(null)}
+                  aria-label="Новая диаграмма"
+                  className="grid size-7 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  <Icon name="Plus" className="size-4" />
+                </button>
+              </ActionTooltip>
+              <ActionTooltip label="Создать заметку .md в корне списка">
+                <button
+                  type="button"
+                  onClick={() => void createNote(null)}
+                  aria-label="Новая заметка .md"
+                  className="grid size-7 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  <Icon name="FileText" className="size-4" />
+                </button>
+              </ActionTooltip>
+            </div>
+          </div>
 
-      <section className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div
+            className="min-h-0 flex-1 overflow-auto p-2"
+            onDragOver={(event) => event.preventDefault()}
+            onDrop={(event) => {
+              const diagramId = event.dataTransfer.getData("text/flow-diagram");
+              const noteId = event.dataTransfer.getData("text/flow-note");
+              if (diagramId !== "") void moveDiagram(diagramId, null);
+              else if (noteId !== "") void moveNote(noteId, null);
+            }}
+          >
+            {creatingFolder && newFolderParentId === null
+              ? renderCreateFolderInput(null)
+              : null}
+
+            <div className="mb-1 flex items-center gap-1 px-1 text-[11px] uppercase tracking-wide text-muted-foreground">
+              <Icon name="Inbox" className="size-3.5" />
+              Без папки
+            </div>
+            <ul className="flex flex-col gap-1">
+              {rootDiagrams.length + rootNotes.length === 0 ? (
+                <li className="px-2 pb-2 text-xs text-muted-foreground">
+                  Перетащите сюда диаграмму или заметку .md, либо создайте новую.
+                </li>
+              ) : (
+                <>
+                  {rootDiagrams.map(renderDiagramRow)}
+                  {rootNotes.map(renderNoteRow)}
+                </>
+              )}
+            </ul>
+
+            <ul className="mt-3 flex flex-col gap-1">
+              {levelOneFolders.map((folder) => renderFolderBlock(folder, 0))}
+            </ul>
+          </div>
+
+          <div className="flex flex-col gap-1.5 border-t border-border p-2">
+            <ActionTooltip
+              label={`Настроить папку хранения диаграмм и .md файлов${
+                storageState?.resolvedStorageDir
+                  ? ` (сейчас: ${storageState.resolvedStorageDir})`
+                  : " (сейчас: встроенная база BB)"
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => setStorageModalOpen(true)}
+                aria-label="Настройки хранения"
+                className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <Icon name="Settings" className="size-3.5 shrink-0" />
+                <span className="min-w-0 flex-1 truncate">{storageLabel}</span>
+                <Icon name="ChevronRight" className="size-3.5 shrink-0" />
+              </button>
+            </ActionTooltip>
+            <ActionTooltip label="Импортировать диаграмму из файла .flow.json">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="w-full"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <Icon name="Upload" className="size-4" />
+                Импорт JSON
+              </Button>
+            </ActionTooltip>
+          </div>
+          </aside>
+        </>
+      ) : null}
+
+      <section className="relative isolate flex min-h-0 min-w-0 flex-1 flex-col">
         {activeNote === null ? (
           <>
         <header className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2">
+          <ActionTooltip
+            label={
+              leftPanelOpen
+                ? "Скрыть левую панель (список папок и диаграмм)"
+                : "Показать левую панель (список папок и диаграмм)"
+            }
+          >
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={() => setLeftPanelOpen(!leftPanelOpen)}
+              aria-pressed={leftPanelOpen}
+              aria-label={
+                leftPanelOpen ? "Скрыть левую панель" : "Показать левую панель"
+              }
+            >
+              <Icon
+                name={leftPanelOpen ? "PanelLeftClose" : "PanelLeftOpen"}
+                className="size-4"
+              />
+            </Button>
+          </ActionTooltip>
           <select
             value={doc?.id ?? ""}
             onChange={(event) => {
@@ -2425,9 +2682,7 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
                 variant="ghost"
                 size="sm"
                 onClick={() =>
-                  setRightPanel((current) =>
-                    current === "notes" ? "none" : "notes",
-                  )
+                  openRightPanel(rightPanel === "notes" ? "none" : "notes")
                 }
                 disabled={doc === null}
                 aria-pressed={rightPanel === "notes"}
@@ -2446,7 +2701,7 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
                 variant="ghost"
                 size="sm"
                 onClick={() =>
-                  setRightPanel((current) => (current === "uml" ? "none" : "uml"))
+                  openRightPanel(rightPanel === "uml" ? "none" : "uml")
                 }
                 disabled={doc === null}
                 aria-pressed={rightPanel === "uml"}
@@ -2455,6 +2710,34 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
               >
                 <Icon name="Code2" className="size-4" />
                 <span className="hidden lg:inline">UML</span>
+              </Button>
+            </ActionTooltip>
+            <ActionTooltip
+              label={
+                rightPanel !== "none"
+                  ? "Свернуть правую панель (Заметки / UML)"
+                  : "Развернуть правую панель (Заметки / UML)"
+              }
+            >
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                onClick={toggleRightPanel}
+                disabled={doc === null}
+                aria-pressed={rightPanel !== "none"}
+                aria-label={
+                  rightPanel !== "none"
+                    ? "Свернуть правую панель"
+                    : "Развернуть правую панель"
+                }
+              >
+                <Icon
+                  name={
+                    rightPanel !== "none" ? "PanelRightClose" : "PanelRightOpen"
+                  }
+                  className="size-4"
+                />
               </Button>
             </ActionTooltip>
             <div className="relative">
@@ -2619,6 +2902,8 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
           <StandaloneNoteEditor
             note={activeNote}
             saveStatus={noteSaveStatus}
+            leftPanelOpen={leftPanelOpen}
+            onToggleLeftPanel={() => setLeftPanelOpen(!leftPanelOpen)}
             onChange={updateNote}
             onCopy={() => void copyNote()}
             onSaveAs={() => void saveNoteAsFile()}
@@ -2654,7 +2939,7 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
               onToggleCheckbox={toggleNotesCheckbox}
               onCopyNotes={() => void copyNotes()}
               onSaveNotes={() => void handleExport("markdown-notes")}
-              onPanelChange={setRightPanel}
+              onPanelChange={openRightPanel}
               onSaveUml={(format) => void handleExport(format)}
             />
           </div>

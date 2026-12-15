@@ -30,6 +30,9 @@ export interface StandaloneNoteEditorProps {
   onSaveAs: () => void;
   onDelete: () => void;
   onClose: () => void;
+  /** Current left panel state; the toggle only renders when the handler exists. */
+  leftPanelOpen?: boolean;
+  onToggleLeftPanel?: () => void;
 }
 
 /** Full-width Markdown workspace for a standalone `.md` note. */
@@ -41,6 +44,8 @@ export function StandaloneNoteEditor({
   onSaveAs,
   onDelete,
   onClose,
+  leftPanelOpen = true,
+  onToggleLeftPanel,
 }: StandaloneNoteEditorProps) {
   const [view, setView] = useState<NoteView>("edit");
   const [deleteArmed, setDeleteArmed] = useState(false);
@@ -123,6 +128,30 @@ export function StandaloneNoteEditor({
   return (
     <div className="flex h-full min-h-0 flex-col">
       <header className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2">
+        {onToggleLeftPanel === undefined ? null : (
+          <ActionTooltip
+            label={
+              leftPanelOpen
+                ? "Скрыть левую панель (список папок и заметок)"
+                : "Показать левую панель (список папок и заметок)"
+            }
+          >
+            <button
+              type="button"
+              onClick={onToggleLeftPanel}
+              aria-pressed={leftPanelOpen}
+              aria-label={
+                leftPanelOpen ? "Скрыть левую панель" : "Показать левую панель"
+              }
+              className="grid size-8 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              <Icon
+                name={leftPanelOpen ? "PanelLeftClose" : "PanelLeftOpen"}
+                className="size-4"
+              />
+            </button>
+          </ActionTooltip>
+        )}
         <Icon name="FileText" className="size-4 shrink-0 text-muted-foreground" />
         <ActionTooltip label="Нажмите, чтобы переименовать заметку">
           <input

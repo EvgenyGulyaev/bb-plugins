@@ -36,6 +36,22 @@ describe("icon set", () => {
     expect(rect?.getAttribute("rx")).toBe("6");
   });
 
+  it("bundles the panel toggle glyphs", () => {
+    for (const name of [
+      "PanelLeftClose",
+      "PanelLeftOpen",
+      "PanelRightClose",
+      "PanelRightOpen",
+    ] as const) {
+      const { container, unmount } = render(<Icon name={name} />);
+      expect(
+        container.querySelector(`svg[data-icon="${name}"]`),
+        `missing ${name}`,
+      ).not.toBeNull();
+      unmount();
+    }
+  });
+
   it("marks decorative icons for accessibility and testability", () => {
     const { container } = render(<Icon name="Settings" />);
     const svg = container.querySelector("svg");
