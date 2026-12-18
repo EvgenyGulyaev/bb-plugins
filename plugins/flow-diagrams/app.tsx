@@ -12,6 +12,13 @@ import { Button } from "@/components/ui/button";
 import { Icon, type IconName } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 import type { rpcContract } from "./server.ts";
+import type { BacklinkHit } from "./src/backlinks.ts";
+import {
+  ALLOWED_IMAGE_MIMES,
+  MAX_ASSET_BYTES,
+  bytesToBase64,
+  relativeAssetSrc,
+} from "./src/assets.ts";
 import {
   addChildNode,
   addFreeNode,
@@ -80,6 +87,8 @@ import {
 const PANEL_PATH = "diagrams";
 const HISTORY_LIMIT = 50;
 const AUTOSAVE_DELAY_MS = 700;
+/** Realtime bursts (autosave + rename) must not rescan the store per event. */
+const BACKLINKS_REFRESH_DEBOUNCE_MS = 400;
 const REMOTE_RELOAD_GUARD_MS = 1_500;
 const DELETE_CONFIRM_MS = 4_000;
 
@@ -329,6 +338,8 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
     null,
   );
   const [storageState, setStorageState] = useState<StorageState | null>(null);
+  /** Bumped on every realtime event so «Ссылаются сюда» refreshes. */
+  const [backlinksRevision, setBacklinksRevision] = useState(0);
   const [storageModalOpen, setStorageModalOpen] = useState(false);
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
@@ -521,6 +532,7 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
   const noteSeqRef = useRef(0);
   const noteLoadSeqRef = useRef(0);
   const noteDebounceTimerRef = useRef<number | null>(null);
+  const backlinksTimerRef = useRef<number | null>(null);
   const debounceTimerRef = useRef<number | null>(null);
   const bootstrappedRef = useRef(false);
   const initialSubPathRef = useRef(subPath);
@@ -879,6 +891,15 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
 
   // Realtime: another window saved/deleted a diagram or changed folders.
   useRealtime("diagrams-changed", (payload) => {
+    // A burst of events (autosave, folder rename, …) refreshes the backlink
+    // lists once, not once per event: every refresh is a full store scan.
+    if (backlinksTimerRef.current !== null) {
+      window.clearTimeout(backlinksTimerRef.current);
+    }
+    backlinksTimerRef.current = window.setTimeout(() => {
+      backlinksTimerRef.current = null;
+      setBacklinksRevision((current) => current + 1);
+    }, BACKLINKS_REFRESH_DEBOUNCE_MS);
     const event = (payload ?? {}) as {
       action?: string;
       diagramId?: string;
@@ -1046,6 +1067,17 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
     }, AUTOSAVE_DELAY_MS);
     return clearNoteDebounce;
   }, [activeNote, performNoteSave, clearNoteDebounce]);
+
+  // A debounced backlink refresh must not fire after the panel is gone.
+  useEffect(
+    () => () => {
+      if (backlinksTimerRef.current !== null) {
+        window.clearTimeout(backlinksTimerRef.current);
+        backlinksTimerRef.current = null;
+      }
+    },
+    [],
+  );
 
   // Unmount: fire the pending snapshot so leaving the panel never loses edits.
   const rpcRef = useRef(rpc);
@@ -1607,6 +1639,91 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
         focusSeqRef.current += 1;
         setFocusNodeRequest({ nodeId: hit.nodeId, seq: focusSeqRef.current });
       }
+    },
+    [loadDiagram, openNote, openRightPanel],
+  );
+
+  /** Folder depth drives the relative `.assets/` path written into Markdown. */
+  const folderDepthOf = useCallback(
+    (folderId: string | null): 0 | 1 | 2 => {
+      if (folderId === null) return 0;
+      const folder = folders.find((entry) => entry.id === folderId);
+      if (folder === undefined) return 0;
+      return folder.parentId === null ? 1 : 2;
+    },
+    [folders],
+  );
+
+  /** Validates and stores one image, returning its relative Markdown path. */
+  const uploadImageAsset = useCallback(
+    async (file: File, folderId: string | null): Promise<string | null> => {
+      if (file.size <= 0) {
+        toast.error("Пустой файл изображения");
+        return null;
+      }
+      if (file.size > MAX_ASSET_BYTES) {
+        toast.error("Картинка больше 5 МБ — вставьте файл поменьше");
+        return null;
+      }
+      if (!(ALLOWED_IMAGE_MIMES as readonly string[]).includes(file.type)) {
+        toast.error("Можно вставлять только PNG, JPEG, WebP и GIF");
+        return null;
+      }
+      try {
+        const buffer = await file.arrayBuffer();
+        const dataBase64 = bytesToBase64(new Uint8Array(buffer));
+        const saved = await rpc.call("asset_save", { dataBase64 });
+        return relativeAssetSrc(folderDepthOf(folderId), saved.fileName);
+      } catch (cause) {
+        report(cause);
+        return null;
+      }
+    },
+    [folderDepthOf, report, rpc],
+  );
+
+  const loadAsset = useCallback(
+    async (fileName: string) => {
+      try {
+        const asset = await rpc.call("asset_read", { fileName });
+        return { dataBase64: asset.dataBase64, mime: asset.mime };
+      } catch {
+        // A deleted or foreign image renders as a quiet placeholder.
+        return null;
+      }
+    },
+    [rpc],
+  );
+
+  const loadBacklinks = useCallback(
+    async (kind: "diagram" | "note", id: string) => {
+      const result = await rpc.call("backlinks_get", { kind, id });
+      return result.backlinks;
+    },
+    [rpc],
+  );
+
+  const openBacklink = useCallback(
+    async (hit: BacklinkHit) => {
+      if (hit.sourceKind === "note") {
+        await openNote(hit.sourceId);
+        return;
+      }
+      const sameDiagram =
+        docRef.current?.id === hit.sourceId && activeNoteRef.current === null;
+      if (!sameDiagram) {
+        const ok = await loadDiagram(hit.sourceId, { navigate: true });
+        if (!ok) return;
+      }
+      if (hit.nodeId !== null) {
+        setSelectedNodeIds([hit.nodeId]);
+        setSelectedEdgeId(null);
+        focusSeqRef.current += 1;
+        setFocusNodeRequest({ nodeId: hit.nodeId, seq: focusSeqRef.current });
+        return;
+      }
+      // A wiki-link lives in the diagram notes: reveal that panel.
+      openRightPanel("notes");
     },
     [loadDiagram, openNote, openRightPanel],
   );
@@ -3361,6 +3478,18 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
             onChange={updateNote}
             onCopy={() => void copyNote()}
             onSaveAs={() => void saveNoteAsFile()}
+            onUploadImage={(file) =>
+              uploadImageAsset(file, activeNote.folderId ?? null)
+            }
+            onLoadAsset={loadAsset}
+            assetScope={
+              storageState?.mode === "fs"
+                ? storageState.resolvedStorageDir
+                : "kv"
+            }
+            onLoadBacklinks={loadBacklinks}
+            onOpenBacklink={(hit) => void openBacklink(hit)}
+            backlinksRevision={backlinksRevision}
             onDelete={() => void removeNote(activeNote.id)}
             onClose={() => {
               void (async () => {
@@ -3399,6 +3528,18 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
               onSaveNotes={() => void handleExport("markdown-notes")}
               onPanelChange={openRightPanel}
               onSaveUml={(format) => void handleExport(format)}
+              onUploadImage={(file) =>
+                uploadImageAsset(file, doc.folderId ?? null)
+              }
+              onLoadAsset={loadAsset}
+              assetScope={
+                storageState?.mode === "fs"
+                  ? storageState.resolvedStorageDir
+                  : "kv"
+              }
+              onLoadBacklinks={loadBacklinks}
+              onOpenBacklink={(hit) => void openBacklink(hit)}
+              backlinksRevision={backlinksRevision}
             />
           </div>
         </>

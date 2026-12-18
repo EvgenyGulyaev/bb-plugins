@@ -142,7 +142,11 @@ const RANK: Record<SearchMatchKind, number> = {
   "note-content": 2,
 };
 
-async function loadSnapshot(
+/**
+ * Reads every diagram and note once. A disk store answers from ONE read-only
+ * scan, so callers never pay for N+1 `reconcile` runs.
+ */
+export async function loadStoreSnapshot(
   store: DiagramStore,
 ): Promise<{ diagrams: DiagramDocument[]; notes: NoteDocument[] }> {
   // A disk store can return everything from ONE read-only scan; avoid N+1
@@ -184,7 +188,7 @@ export async function searchStore(
   const matches = (text: string): boolean =>
     findCaseInsensitive(flattenText(text), query) !== null;
 
-  const { diagrams, notes } = await loadSnapshot(store);
+  const { diagrams, notes } = await loadStoreSnapshot(store);
   const ranked: RankedHit[] = [];
 
   for (const doc of diagrams) {

@@ -127,6 +127,15 @@ describe("search, selection and link glyphs", () => {
     }
   });
 
+  it("bundles the image-upload glyph", () => {
+    const { container } = render(<Icon name="ImagePlus" />);
+    const svg = container.querySelector('svg[data-icon="ImagePlus"]');
+    expect(svg).not.toBeNull();
+    expect(svg?.getAttribute("data-icon-root")).toBe("");
+    expect(svg?.getAttribute("aria-hidden")).toBe("true");
+    expect(svg?.children.length).toBeGreaterThan(0);
+  });
+
   it("keeps each new glyph distinct", () => {
     const drawings = (
       ["Search", "Hand", "MousePointer2", "BookOpen", "CopyPlus", "Unlink"] as const

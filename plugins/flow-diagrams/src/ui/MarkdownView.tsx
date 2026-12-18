@@ -1,19 +1,148 @@
-import { Fragment, type ReactNode } from "react";
+import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
+import {
+  extractAssetNameFromSrc,
+  isAllowedImageMime,
+  type AllowedImageMime,
+} from "../assets.ts";
 import {
   type InlineToken,
   type MarkdownBlock,
   type WikiTarget,
+  isSafeUrl,
   parseInlineTokens,
   parseMarkdownBlocks,
   resolveWikiTarget,
 } from "../markdown.ts";
 import { ActionTooltip } from "./Tooltip.tsx";
 
+/** Base64 payload of one stored image, returned by the `asset_read` RPC. */
+export interface LoadedAsset {
+  dataBase64: string;
+  mime: string;
+}
+
+/** A payload whose MIME type already passed the allow-list check. */
+interface VerifiedAsset {
+  dataBase64: string;
+  mime: AllowedImageMime;
+}
+
+/** At most this many decoded images stay in memory per window. */
+const ASSET_CACHE_LIMIT = 64;
+/** keyed by `<storageScope>:<fileName>` so two stores never share an image. */
+const assetCache = new Map<string, VerifiedAsset>();
+
+function verifyAsset(asset: LoadedAsset | null): VerifiedAsset | null {
+  if (asset === null || !isAllowedImageMime(asset.mime)) return null;
+  return { dataBase64: asset.dataBase64, mime: asset.mime };
+}
+
+function cacheAsset(key: string, asset: VerifiedAsset): void {
+  assetCache.delete(key);
+  assetCache.set(key, asset);
+  while (assetCache.size > ASSET_CACHE_LIMIT) {
+    const oldest = assetCache.keys().next().value;
+    if (oldest === undefined) break;
+    assetCache.delete(oldest);
+  }
+}
+
+interface AssetImageProps {
+  alt: string;
+  fileName: string;
+  storageScope: string;
+  loadAsset?: (fileName: string) => Promise<LoadedAsset | null>;
+}
+
+/**
+ * Renders one image from the plugin store. Only a validated `.assets/` name is
+ * ever requested, so a note cannot make the renderer fetch an arbitrary URL.
+ */
+function AssetImage({
+  alt,
+  fileName,
+  storageScope,
+  loadAsset,
+}: AssetImageProps) {
+  const key = `${storageScope}:${fileName}`;
+  const [asset, setAsset] = useState<VerifiedAsset | null>(
+    () => assetCache.get(key) ?? null,
+  );
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    if (loadAsset === undefined) return;
+    const cached = assetCache.get(key);
+    if (cached !== undefined) {
+      setAsset(cached);
+      setFailed(false);
+      return;
+    }
+    let cancelled = false;
+    setAsset(null);
+    setFailed(false);
+    void loadAsset(fileName)
+      .then((loaded) => {
+        if (cancelled) return;
+        // Only the four allow-listed MIME types may become a `data:` URL.
+        const verified = verifyAsset(loaded);
+        if (verified === null) {
+          setFailed(true);
+          return;
+        }
+        cacheAsset(key, verified);
+        setAsset(verified);
+      })
+      .catch(() => {
+        if (!cancelled) setFailed(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fileName, key, loadAsset]);
+
+  if (loadAsset === undefined) {
+    return (
+      <span className="text-muted-foreground">
+        {alt === "" ? fileName : alt}
+      </span>
+    );
+  }
+
+  if (failed) {
+    return (
+      <span className="my-2 inline-flex items-center gap-1 rounded border border-dashed border-border px-2 py-1 text-[11px] text-muted-foreground">
+        <Icon name="Image" className="size-3.5 shrink-0" />
+        Не удалось загрузить картинку
+      </span>
+    );
+  }
+
+  if (asset === null) {
+    return (
+      <span className="my-2 inline-flex items-center gap-1 rounded border border-border px-2 py-1 text-[11px] text-muted-foreground">
+        <Icon name="LoaderCircle" className="size-3.5 shrink-0 animate-spin" />
+        Загрузка картинки…
+      </span>
+    );
+  }
+
+  return (
+    <img
+      src={`data:${asset.mime};base64,${asset.dataBase64}`}
+      alt={alt}
+      className="my-2 max-h-80 max-w-full rounded-md border border-border object-contain"
+    />
+  );
+}
+
 interface InlineOptions {
   wikiTargets: ReadonlyArray<WikiTarget>;
   onOpenWikiLink?: (target: string, resolved: WikiTarget | null) => void;
+  loadAsset?: (fileName: string) => Promise<LoadedAsset | null>;
+  storageScope: string;
 }
 
 function noteTitle(target: string): string {
@@ -113,6 +242,40 @@ function renderInline(
             {token.text}
           </code>
         );
+      case "image": {
+        const fileName = extractAssetNameFromSrc(token.src);
+        if (fileName !== null) {
+          return (
+            <AssetImage
+              // Switching storage must not flash the other store's image.
+              key={`${options.storageScope}:${fileName}`}
+              alt={token.alt}
+              fileName={fileName}
+              storageScope={options.storageScope}
+              loadAsset={options.loadAsset}
+            />
+          );
+        }
+        // Remote images are never loaded silently; a safe URL becomes a link.
+        if (isSafeUrl(token.src)) {
+          return (
+            <a
+              key={index}
+              href={token.src}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-primary underline underline-offset-2"
+            >
+              {token.alt.trim() === "" ? token.src : token.alt}
+            </a>
+          );
+        }
+        return (
+          <span key={index} className="text-muted-foreground">
+            {token.alt.trim() === "" ? "Картинка" : token.alt}
+          </span>
+        );
+      }
       case "wikilink":
         return renderWikiLink(index, token, options);
       case "link":
@@ -142,6 +305,10 @@ export interface MarkdownViewProps {
   wikiTargets?: ReadonlyArray<WikiTarget>;
   /** Enables clickable wiki-links; unresolved targets create a new note. */
   onOpenWikiLink?: (target: string, resolved: WikiTarget | null) => void;
+  /** Loads `![alt](.assets/…)` images; without it they render as their name. */
+  loadAsset?: (fileName: string) => Promise<LoadedAsset | null>;
+  /** Store identity for the image cache (`kv` or the resolved disk folder). */
+  storageScope?: string;
 }
 
 /**
@@ -154,9 +321,16 @@ export function MarkdownView({
   blocks,
   wikiTargets = [],
   onOpenWikiLink,
+  loadAsset,
+  storageScope = "kv",
 }: MarkdownViewProps) {
   const parsed = blocks ?? parseMarkdownBlocks(source);
-  const options: InlineOptions = { wikiTargets, onOpenWikiLink };
+  const options: InlineOptions = {
+    wikiTargets,
+    onOpenWikiLink,
+    loadAsset,
+    storageScope,
+  };
   if (parsed.length === 0) {
     return (
       <p className="text-sm text-muted-foreground">

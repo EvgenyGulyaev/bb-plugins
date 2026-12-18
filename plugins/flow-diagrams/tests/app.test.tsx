@@ -3,6 +3,7 @@ import { cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import type { RenderedSlot } from "@get-bb/plugin-sdk/testing/app";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { findBacklinks } from "../src/backlinks.ts";
 import { createDefaultDiagram } from "../src/graph.ts";
 import { searchStore } from "../src/search.ts";
 import {
@@ -66,6 +67,7 @@ interface Mounted {
   saves: DiagramDocument[];
   noteSaves: NoteDocument[];
   savedFiles: string[];
+  assetSaves: string[];
 }
 
 function mount(
@@ -79,6 +81,8 @@ function mount(
     settingsResolvedDir?: string;
     fsListFailPaths?: string[];
     noteGetDelayById?: Record<string, number>;
+    assetSaveDelayMs?: number;
+    backlinksDelayMs?: number;
     firstNodePatch?: Partial<DiagramDocument["nodes"][number]>;
   } = {},
 ): Mounted {
@@ -107,6 +111,7 @@ function mount(
   const saves: DiagramDocument[] = [];
   const noteSaves: NoteDocument[] = [];
   const savedFiles: string[] = [];
+  const assetSaves: string[] = [];
   let failuresLeft = options.failSaves ?? 0;
   const summaries = (): DiagramSummary[] =>
     [...docs.values()].map(summarizeDiagram);
@@ -159,6 +164,41 @@ function mount(
           } as unknown as DiagramStore;
           return { hits: await searchStore(store, query, limit ?? 50) };
         },
+        backlinks_get: async ({
+          kind,
+          id,
+        }: {
+          kind: "diagram" | "note";
+          id: string;
+        }) => {
+          const store = {
+            listDiagrams: async () => summaries(),
+            getDiagram: async (diagramId: string) =>
+              docs.get(diagramId) ?? null,
+            listNotes: async () => noteSummaries(),
+            getNote: async (noteId: string) => noteDocs.get(noteId) ?? null,
+          } as unknown as DiagramStore;
+          if (options.backlinksDelayMs !== undefined) {
+            await new Promise((resolve) =>
+              setTimeout(resolve, options.backlinksDelayMs),
+            );
+          }
+          return { backlinks: await findBacklinks(store, kind, id) };
+        },
+        asset_save: async ({ dataBase64 }: { dataBase64: string }) => {
+          if (options.assetSaveDelayMs !== undefined) {
+            await new Promise((resolve) =>
+              setTimeout(resolve, options.assetSaveDelayMs),
+            );
+          }
+          assetSaves.push(dataBase64);
+          return { fileName: "img_test.png", mime: "image/png", bytes: 12 };
+        },
+        asset_read: ({ fileName }: { fileName: string }) => ({
+          fileName,
+          dataBase64: "AAAA",
+          mime: "image/png",
+        }),
         notes_move_folder: ({
           id,
           folderId,
@@ -313,6 +353,7 @@ function mount(
     saves,
     noteSaves,
     savedFiles,
+    assetSaves,
   };
 }
 
@@ -2653,5 +2694,573 @@ describe("review regressions: terminal shape", () => {
     expect(path).toContain("A 28 28");
     expect(path).not.toContain("A 210 210");
     expect(path).not.toContain("-");
+  });
+});
+
+const PNG_BYTES = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0];
+
+/** The `[[` popup is the only listbox; native <option> rows live elsewhere. */
+function wikiListbox(): HTMLElement {
+  const listbox = document.querySelector('[role="listbox"]');
+  expect(listbox, "нет попапа [[").not.toBeNull();
+  return listbox as HTMLElement;
+}
+
+function wikiOption(listbox: HTMLElement, name: string): HTMLElement {
+  return within(listbox).getByRole("option", { name });
+}
+
+describe("[[ autocomplete in the editors", () => {
+  it("filters on typing, inserts on Enter and closes on Escape", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const mounted = mount({ standaloneNotes: [NOTE] });
+      const textarea = (await mounted.slot.findByLabelText(
+        "Текст заметок в Markdown",
+      )) as HTMLTextAreaElement;
+
+      fireEvent.change(textarea, { target: { value: "См. [[Ид" } });
+      // The row commits on `mouseDown`, so the textarea never loses focus.
+      fireEvent.mouseDown(wikiOption(wikiListbox(), "Идеи"));
+      await waitFor(() => {
+        expect(textarea.value).toBe("См. [[Идеи]]");
+      });
+      expect(document.querySelector('[role="listbox"]')).toBeNull();
+
+      fireEvent.change(textarea, { target: { value: "ещё [[Ид" } });
+      wikiOption(wikiListbox(), "Идеи");
+      fireEvent.keyDown(textarea, { key: "Escape" });
+      expect(document.querySelector('[role="listbox"]')).toBeNull();
+      // Escape belongs to the popup: the notes panel stays open.
+      expect(
+        mounted.slot.getByLabelText("Текст заметок в Markdown"),
+      ).toBeTruthy();
+      mounted.slot.lifecycle.unmount();
+    } finally {
+      restore();
+    }
+  });
+
+  it("moves the highlight with the arrow keys", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const mounted = mount({ standaloneNotes: [NOTE] });
+      const textarea = (await mounted.slot.findByLabelText(
+        "Текст заметок в Markdown",
+      )) as HTMLTextAreaElement;
+
+      fireEvent.change(textarea, { target: { value: "[[" } });
+      const listbox = wikiListbox();
+      expect(
+        wikiOption(listbox, "Идеи").getAttribute("aria-selected"),
+      ).toBe("true");
+      fireEvent.keyDown(textarea, { key: "ArrowDown" });
+      expect(
+        wikiOption(listbox, "Вторая").getAttribute("aria-selected"),
+      ).toBe("true");
+      fireEvent.keyDown(textarea, { key: "Enter" });
+      await waitFor(() => {
+        expect(textarea.value).toBe("[[Вторая]]");
+      });
+      mounted.slot.lifecycle.unmount();
+    } finally {
+      restore();
+    }
+  });
+
+  it("offers to create a link for a brand-new name", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const mounted = mount();
+      const textarea = (await mounted.slot.findByLabelText(
+        "Текст заметок в Markdown",
+      )) as HTMLTextAreaElement;
+
+      fireEvent.change(textarea, { target: { value: "[[Новая" } });
+      fireEvent.mouseDown(
+        wikiOption(wikiListbox(), "Создать ссылку [[Новая]]"),
+      );
+      await waitFor(() => {
+        expect(textarea.value).toBe("[[Новая]]");
+      });
+      // Creating is only offered by the popup; no note is created on insert.
+      expect(mounted.noteSaves).toHaveLength(0);
+      mounted.slot.lifecycle.unmount();
+    } finally {
+      restore();
+    }
+  });
+
+  it("completes inside a standalone .md note and keeps the panel open", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const mounted = mount({ standaloneNotes: [NOTE] });
+      fireEvent.click(
+        await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+      );
+      const textarea = (await mounted.slot.findByLabelText(
+        "Текст заметки Markdown",
+      )) as HTMLTextAreaElement;
+
+      fireEvent.change(textarea, { target: { value: "См. [[Перв" } });
+      fireEvent.keyDown(textarea, { key: "Tab" });
+      await waitFor(() => {
+        expect(textarea.value).toBe("См. [[Первая]]");
+      });
+
+      fireEvent.change(textarea, { target: { value: "[[Перв" } });
+      wikiOption(wikiListbox(), "Первая");
+      fireEvent.keyDown(textarea, { key: "Escape" });
+      expect(document.querySelector('[role="listbox"]')).toBeNull();
+      // Escape belongs to the popup: the note editor stays open.
+      expect(
+        mounted.slot.getByLabelText("Текст заметки Markdown"),
+      ).toBeTruthy();
+      mounted.slot.lifecycle.unmount();
+    } finally {
+      restore();
+    }
+  });
+});
+
+describe("backlinks panel", () => {
+  it("lists incoming links and jumps to the source diagram", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const mounted = mount({
+        diagramNotes: "См. [[Идеи]]",
+        standaloneNotes: [NOTE],
+      });
+      fireEvent.click(
+        await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+      );
+
+      await mounted.slot.findByText("Ссылаются сюда (1)");
+      await waitFor(() => {
+        expect(rpcCalls(mounted.slot, "backlinks_get").length).toBeGreaterThan(0);
+      });
+      fireEvent.click(
+        await mounted.slot.findByLabelText(
+          "Ссылка в заметках схемы «Первая»",
+        ),
+      );
+
+      await waitFor(() => {
+        expect(
+          rpcCalls(mounted.slot, "diagrams_get").some(
+            (call) => (call.input as { id?: string }).id === "diag_a",
+          ),
+        ).toBe(true);
+      });
+      expect(
+        await mounted.slot.findByRole("button", { name: "Блок: Старт" }),
+      ).toBeTruthy();
+    } finally {
+      restore();
+    }
+  });
+
+  it("jumps to a block that is attached to the document", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const mounted = mount({
+        firstNodePatch: { linkedTarget: { kind: "note", id: "note_1" } },
+        standaloneNotes: [NOTE],
+      });
+      fireEvent.click(
+        await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+      );
+
+      await mounted.slot.findByText("Ссылаются сюда (1)");
+      fireEvent.click(
+        await mounted.slot.findByLabelText(
+          "Блок в схеме «Первая» привязан к этому документу",
+        ),
+      );
+      await waitFor(() => {
+        expect(
+          mounted.slot.getByLabelText("Текст заметок в Markdown"),
+        ).toBeTruthy();
+      });
+    } finally {
+      restore();
+    }
+  });
+
+  it("stays quiet at zero links", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const mounted = mount();
+      await mounted.slot.findByText("Ссылаются сюда (0)");
+      expect(mounted.slot.queryByText("Пока никто не ссылается")).toBeNull();
+      mounted.slot.lifecycle.unmount();
+    } finally {
+      restore();
+    }
+  });
+});
+
+describe("pasting images into notes", () => {
+  it("uploads a screenshot and writes a root-relative asset path", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const mounted = mount({ standaloneNotes: [NOTE] });
+      fireEvent.click(
+        await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+      );
+      const textarea = (await mounted.slot.findByLabelText(
+        "Текст заметки Markdown",
+      )) as HTMLTextAreaElement;
+      const file = new File([Uint8Array.from(PNG_BYTES)], "shot.png", {
+        type: "image/png",
+      });
+
+      fireEvent.paste(textarea, {
+        clipboardData: { files: [file], items: [], types: ["Files"] },
+      });
+
+      await waitFor(() => {
+        expect(rpcCalls(mounted.slot, "asset_save")).toHaveLength(1);
+      });
+      await waitFor(() => {
+        expect(textarea.value).toContain(
+          "![Изображение](.assets/img_test.png)",
+        );
+      });
+      expect(mounted.assetSaves).toHaveLength(1);
+    } finally {
+      restore();
+    }
+  });
+
+  it("uses ../.assets for a diagram inside a level-1 folder", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const mounted = mount({
+        folders: [FOLDER],
+        diagramFolderId: FOLDER.id,
+      });
+      const textarea = (await mounted.slot.findByLabelText(
+        "Текст заметок в Markdown",
+      )) as HTMLTextAreaElement;
+      const file = new File([Uint8Array.from(PNG_BYTES)], "shot.png", {
+        type: "image/png",
+      });
+
+      fireEvent.paste(textarea, {
+        clipboardData: { files: [file], items: [], types: ["Files"] },
+      });
+
+      await waitFor(() => {
+        expect(rpcCalls(mounted.slot, "asset_save")).toHaveLength(1);
+      });
+      await waitFor(() => {
+        expect(textarea.value).toContain(
+          "![Изображение](../.assets/img_test.png)",
+        );
+      });
+    } finally {
+      restore();
+    }
+  });
+
+  it("offers an upload button in the note editor", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const mounted = mount({ standaloneNotes: [NOTE] });
+      fireEvent.click(
+        await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+      );
+      expect(
+        await mounted.slot.findAllByLabelText("Вставить картинку"),
+      ).toHaveLength(1);
+    } finally {
+      restore();
+    }
+  });
+});
+
+describe("review regressions: async uploads and backlinks", () => {
+  const imageFile = () =>
+    new File([Uint8Array.from(PNG_BYTES)], "shot.png", {
+      type: "image/png",
+    });
+
+  it("replaces a selected range instead of only the caret", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const mounted = mount({ standaloneNotes: [NOTE] });
+      const textarea = (await mounted.slot.findByLabelText(
+        "Текст заметок в Markdown",
+      )) as HTMLTextAreaElement;
+
+      fireEvent.change(textarea, { target: { value: "[[Ид" } });
+      await mounted.slot.findByRole("option", { name: "Идеи" });
+      textarea.setSelectionRange(0, 5);
+      fireEvent.keyDown(textarea, { key: "Enter" });
+      await waitFor(() => {
+        expect(textarea.value).toBe("[[Идеи]]");
+      });
+      mounted.slot.lifecycle.unmount();
+    } finally {
+      restore();
+    }
+  });
+
+  it("accepts a clipboard image that only exposes items", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const mounted = mount();
+      const textarea = (await mounted.slot.findByLabelText(
+        "Текст заметок в Markdown",
+      )) as HTMLTextAreaElement;
+      const file = imageFile();
+
+      fireEvent.paste(textarea, {
+        clipboardData: {
+          files: [],
+          items: [
+            { kind: "string", type: "text/plain", getAsFile: () => null },
+            { kind: "file", type: "image/png", getAsFile: () => file },
+          ],
+          types: ["Files"],
+        },
+      });
+
+      await waitFor(() => {
+        expect(rpcCalls(mounted.slot, "asset_save")).toHaveLength(1);
+      });
+      await waitFor(() => {
+        expect(textarea.value).toContain(
+          "![Изображение](.assets/img_test.png)",
+        );
+      });
+      mounted.slot.lifecycle.unmount();
+    } finally {
+      restore();
+    }
+  });
+
+  it("never writes an image into a diagram opened mid-upload", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const mounted = mount({ assetSaveDelayMs: 150 });
+      const textarea = (await mounted.slot.findByLabelText(
+        "Текст заметок в Markdown",
+      )) as HTMLTextAreaElement;
+
+      fireEvent.paste(textarea, {
+        clipboardData: { files: [imageFile()], items: [], types: ["Files"] },
+      });
+      // Switch BEFORE the upload resolves.
+      fireEvent.click(await mounted.slot.findByLabelText("Открыть «Вторая»"));
+
+      await waitFor(() => {
+        expect(rpcCalls(mounted.slot, "asset_save")).toHaveLength(1);
+      });
+      await new Promise((resolve) => setTimeout(resolve, 350));
+
+      expect(mounted.docs.get("diag_a")?.notes).toBe("");
+      expect(mounted.docs.get("diag_b")?.notes).toBe("");
+      const area = mounted.slot.getByLabelText(
+        "Текст заметок в Markdown",
+      ) as HTMLTextAreaElement;
+      expect(area.value).toBe("");
+      mounted.slot.lifecycle.unmount();
+    } finally {
+      restore();
+    }
+  });
+
+  it("never writes an image into a note opened mid-upload", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const other: NoteDocument = {
+        id: "note_2",
+        title: "Другая",
+        content: "# Другая\n",
+        folderId: null,
+        createdAt: 1,
+        updatedAt: 1,
+      };
+      const mounted = mount({
+        assetSaveDelayMs: 150,
+        standaloneNotes: [NOTE, other],
+      });
+      fireEvent.click(
+        await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+      );
+      const textarea = (await mounted.slot.findByLabelText(
+        "Текст заметки Markdown",
+      )) as HTMLTextAreaElement;
+
+      fireEvent.paste(textarea, {
+        clipboardData: { files: [imageFile()], items: [], types: ["Files"] },
+      });
+      fireEvent.click(
+        await mounted.slot.findByLabelText("Открыть заметку «Другая»"),
+      );
+
+      await waitFor(() => {
+        expect(rpcCalls(mounted.slot, "asset_save")).toHaveLength(1);
+      });
+      await new Promise((resolve) => setTimeout(resolve, 350));
+
+      expect(mounted.noteDocs.get("note_2")?.content).not.toContain(
+        "Изображение",
+      );
+      expect(mounted.noteDocs.get("note_1")?.content).not.toContain(
+        "Изображение",
+      );
+      const area = mounted.slot.getByLabelText(
+        "Текст заметки Markdown",
+      ) as HTMLTextAreaElement;
+      expect(area.value).not.toContain("Изображение");
+      mounted.slot.lifecycle.unmount();
+    } finally {
+      restore();
+    }
+  });
+
+  it("drops backlinks of the previous document while the next one loads", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const other: NoteDocument = {
+        id: "note_2",
+        title: "Другая",
+        content: "# Другая\n",
+        folderId: null,
+        createdAt: 1,
+        updatedAt: 1,
+      };
+      const mounted = mount({
+        diagramNotes: "См. [[Идеи]]",
+        standaloneNotes: [NOTE, other],
+        backlinksDelayMs: 120,
+      });
+      fireEvent.click(
+        await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+      );
+      await mounted.slot.findByText("Ссылаются сюда (1)");
+      const stale = "Ссылка в заметках схемы «Первая»";
+      await mounted.slot.findByLabelText(stale);
+
+      fireEvent.click(
+        await mounted.slot.findByLabelText("Открыть заметку «Другая»"),
+      );
+      // The new note is already on screen while its backlinks are still loading
+      // (120 ms): the previous document's row must be gone by then.
+      await waitFor(() => {
+        const area = mounted.slot.getByLabelText(
+          "Текст заметки Markdown",
+        ) as HTMLTextAreaElement;
+        expect(area.value).toBe("# Другая\n");
+      });
+      expect(mounted.slot.queryByLabelText(stale)).toBeNull();
+      await mounted.slot.findByText("Ссылаются сюда (0)");
+      mounted.slot.lifecycle.unmount();
+    } finally {
+      restore();
+    }
+  });
+
+  it("refreshes backlinks once for a burst of realtime events", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const mounted = mount();
+      await mounted.slot.findByText("Ссылаются сюда (0)");
+      await waitFor(() => {
+        expect(rpcCalls(mounted.slot, "backlinks_get").length).toBeGreaterThan(
+          0,
+        );
+      });
+      const before = rpcCalls(mounted.slot, "backlinks_get").length;
+
+      await mounted.slot.behavior.emitRealtime("diagrams-changed", {
+        action: "saved",
+        diagramId: "diag_a",
+        updatedAt: Date.now() + 5_000,
+      });
+      await mounted.slot.behavior.emitRealtime("diagrams-changed", {
+        action: "note-saved",
+        noteId: "note_absent",
+        updatedAt: Date.now() + 5_000,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 700));
+
+      expect(
+        rpcCalls(mounted.slot, "backlinks_get").length - before,
+      ).toBe(1);
+      mounted.slot.lifecycle.unmount();
+    } finally {
+      restore();
+    }
+  });
+});
+
+describe("review regressions: autocomplete and upload counters", () => {
+  it("clamps the highlight when the arrow keys run past the list", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const mounted = mount({ standaloneNotes: [NOTE] });
+      const textarea = (await mounted.slot.findByLabelText(
+        "Текст заметок в Markdown",
+      )) as HTMLTextAreaElement;
+
+      fireEvent.change(textarea, { target: { value: "[[" } });
+      const listbox = wikiListbox();
+      const count = within(listbox).getAllByRole("option").length;
+      for (let step = 0; step < count + 3; step += 1) {
+        fireEvent.keyDown(textarea, { key: "ArrowDown" });
+      }
+      fireEvent.keyDown(textarea, { key: "Enter" });
+      await waitFor(() => {
+        expect(textarea.value.startsWith("[[")).toBe(true);
+        expect(textarea.value.endsWith("]]")).toBe(true);
+        expect(textarea.value.length).toBeGreaterThan(4);
+      });
+      mounted.slot.lifecycle.unmount();
+    } finally {
+      restore();
+    }
+  });
+
+  it("handles two rapid pastes without dropping the second image", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const mounted = mount({ assetSaveDelayMs: 100 });
+      const textarea = (await mounted.slot.findByLabelText(
+        "Текст заметок в Markdown",
+      )) as HTMLTextAreaElement;
+      const file = new File([Uint8Array.from(PNG_BYTES)], "shot.png", {
+        type: "image/png",
+      });
+
+      fireEvent.paste(textarea, {
+        clipboardData: { files: [file], items: [], types: ["Files"] },
+      });
+      fireEvent.paste(textarea, {
+        clipboardData: { files: [file], items: [], types: ["Files"] },
+      });
+
+      await waitFor(() => {
+        expect(rpcCalls(mounted.slot, "asset_save")).toHaveLength(2);
+      });
+      await waitFor(() => {
+        const inserted =
+          textarea.value.match(/!\[Изображение\]\(/gu) ?? [];
+        expect(inserted).toHaveLength(2);
+      });
+      // The spinner clears only after BOTH uploads settle.
+      const button = mounted.slot.getByLabelText(
+        "Вставить картинку",
+      ) as HTMLButtonElement;
+      await waitFor(() => {
+        expect(button.disabled).toBe(false);
+      });
+      mounted.slot.lifecycle.unmount();
+    } finally {
+      restore();
+    }
   });
 });
