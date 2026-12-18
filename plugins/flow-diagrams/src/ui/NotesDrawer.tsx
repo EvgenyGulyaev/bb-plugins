@@ -1,7 +1,10 @@
 import { useRef } from "react";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
-import { prefixMarkdownLines } from "../markdown.ts";
+import {
+  type WikiTarget,
+  prefixMarkdownLines,
+} from "../markdown.ts";
 import type { ExportFormat } from "../save-file.ts";
 import { MAX_NOTES_LENGTH } from "../types.ts";
 import type { DiagramDocument } from "../types.ts";
@@ -29,6 +32,8 @@ const FORMATS: ReadonlyArray<{
 export interface NotesDrawerProps {
   doc: DiagramDocument;
   panel: Exclude<RightPanel, "none">;
+  wikiTargets?: ReadonlyArray<WikiTarget>;
+  onOpenWikiLink?: (target: string, resolved: WikiTarget | null) => void;
   notesMode: NotesMode;
   onNotesModeChange: (mode: NotesMode) => void;
   onChangeNotes: (notes: string) => void;
@@ -46,6 +51,8 @@ export interface NotesDrawerProps {
 export function NotesDrawer({
   doc,
   panel,
+  wikiTargets,
+  onOpenWikiLink,
   notesMode,
   onNotesModeChange,
   onChangeNotes,
@@ -121,6 +128,8 @@ export function NotesDrawer({
       className="flex h-full min-h-0 flex-col border-l border-border bg-card"
       style={{ width: 380, maxWidth: "100vw" }}
       aria-label="Панель заметок и кода"
+      data-flow-no-canvas-select-all=""
+      tabIndex={-1}
     >
       <div className="flex shrink-0 items-center gap-1 border-b border-border px-2 py-1.5">
         <ActionTooltip label="Markdown-заметки этой диаграммы">
@@ -238,10 +247,16 @@ export function NotesDrawer({
               className="min-h-0 flex-1 resize-none border-0 bg-transparent p-3 font-mono text-[12px] leading-relaxed text-foreground outline-none"
             />
           ) : (
-            <div className="min-h-0 flex-1 overflow-auto p-3">
+            <div
+              tabIndex={-1}
+              data-flow-no-canvas-select-all=""
+              className="min-h-0 flex-1 overflow-auto p-3 outline-none"
+            >
               <MarkdownView
                 source={doc.notes}
                 onToggleCheckbox={onToggleCheckbox}
+                wikiTargets={wikiTargets}
+                onOpenWikiLink={onOpenWikiLink}
               />
             </div>
           )}

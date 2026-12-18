@@ -102,3 +102,40 @@ describe("plugin logo", () => {
     expect(container.querySelectorAll("path")).toHaveLength(4);
   });
 });
+
+describe("search, selection and link glyphs", () => {
+  it("bundles every V4 control as a real svg", () => {
+    for (const name of [
+      "Search",
+      "Hand",
+      "MousePointer2",
+      "BookOpen",
+      "CopyPlus",
+      "Unlink",
+      "Network",
+    ] as const) {
+      const { container, unmount } = render(<Icon name={name} />);
+      const svg = container.querySelector(`svg[data-icon="${name}"]`);
+      expect(svg, `missing ${name}`).not.toBeNull();
+      expect(svg?.getAttribute("data-icon-root")).toBe("");
+      expect(svg?.getAttribute("aria-hidden")).toBe("true");
+      expect(
+        svg?.children.length,
+        `empty drawing for ${name}`,
+      ).toBeGreaterThan(0);
+      unmount();
+    }
+  });
+
+  it("keeps each new glyph distinct", () => {
+    const drawings = (
+      ["Search", "Hand", "MousePointer2", "BookOpen", "CopyPlus", "Unlink"] as const
+    ).map((name) => {
+      const { container, unmount } = render(<Icon name={name} />);
+      const markup = container.querySelector("svg")?.innerHTML ?? "";
+      unmount();
+      return markup;
+    });
+    expect(new Set(drawings).size).toBe(drawings.length);
+  });
+});

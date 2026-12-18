@@ -679,6 +679,50 @@ export function createFsStore(rootDir: string) {
       };
     });
 
+  /**
+   * Everything search needs from ONE read-only scan: a single lock, one
+   * `reconcile`, and no `writeMeta` at all (searching must never rewrite the
+   * metadata file or block the save queue for every diagram).
+   */
+  const readAllForSearch = (): Promise<{
+    diagrams: DiagramDocument[];
+    notes: NoteDocument[];
+  }> =>
+    withRootLock(root, async () => {
+      const { meta, scan } = await reconcile(root);
+      const seen = new Set<string>();
+      const diagrams: DiagramDocument[] = [];
+      for (const entry of scan.diagrams) {
+        if (seen.has(entry.doc.id)) continue;
+        seen.add(entry.doc.id);
+        const folder = folderByRelDir(meta, entry.relDir);
+        const notes =
+          entry.companion !== null
+            ? (await readNoteContent(root, entry.companion)).slice(
+                0,
+                MAX_NOTES_LENGTH,
+              )
+            : (entry.doc.notes ?? "");
+        diagrams.push({ ...entry.doc, folderId: folder?.id ?? null, notes });
+      }
+      const notes: NoteDocument[] = [];
+      for (const entry of meta.notes) {
+        const content = await readNoteContent(
+          root,
+          path.join(root, entry.relPath),
+        );
+        notes.push({
+          id: entry.id,
+          title: entry.title,
+          content,
+          folderId: entry.folderId,
+          createdAt: entry.createdAt,
+          updatedAt: entry.updatedAt,
+        });
+      }
+      return { diagrams, notes };
+    });
+
   const saveNoteUnlocked = async (
     note: NoteDocument,
     meta: FsMeta,
@@ -990,6 +1034,7 @@ export function createFsStore(rootDir: string) {
     moveDiagramToFolder,
     listNotes,
     getNote,
+    readAllForSearch,
     saveNote,
     deleteNote,
     moveNoteToFolder,

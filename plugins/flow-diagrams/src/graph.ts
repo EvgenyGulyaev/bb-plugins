@@ -17,6 +17,83 @@ export const NODE_SIZES: Record<NodeKind, { width: number; height: number }> = {
   note: { width: 200, height: 72 },
 };
 
+/** One wrapped text line in an auto-height block. */
+export const AUTO_LINE_HEIGHT = 18;
+/** Tallest a block may grow before the editor scrolls instead. */
+export const MAX_AUTO_HEIGHT = 420;
+/** Extra room reserved under the text for the linked note/diagram badge. */
+export const LINK_BADGE_EXTRA_HEIGHT = 24;
+
+const BASE_PADDING: Record<NodeKind, number> = {
+  process: 24,
+  terminal: 20,
+  note: 26,
+  decision: 34,
+};
+const AVG_CHAR_WIDTH = 7.2;
+const MIN_CHARS_PER_LINE = 10;
+
+/** Usable text width inside a block, in px. */
+function textAreaWidth(kind: NodeKind, width: number): number {
+  return kind === "decision" ? 0.62 * width - 24 : width - 28;
+}
+
+/** Greedy word wrap; a word longer than the line simply overflows one line. */
+function wrappedLineCount(line: string, charsPerLine: number): number {
+  const trimmed = line.trim();
+  if (trimmed === "") return 1;
+  let lines = 1;
+  let used = 0;
+  for (const word of trimmed.split(/\s+/u)) {
+    const length = word.length;
+    if (length > charsPerLine) {
+      if (used > 0) lines += 1;
+      lines += Math.ceil(length / charsPerLine) - 1;
+      used = length % charsPerLine || charsPerLine;
+      continue;
+    }
+    if (used === 0) {
+      used = length;
+      continue;
+    }
+    if (used + 1 + length <= charsPerLine) {
+      used += 1 + length;
+      continue;
+    }
+    lines += 1;
+    used = length;
+  }
+  return lines;
+}
+
+/**
+ * Height a block needs for its text: the canonical height for one or two short
+ * lines (so old documents and layouts are untouched), growing downward for
+ * long or multiline text, and one badge taller when a `.md`/diagram is linked.
+ */
+export function computeNodeHeight(
+  kind: NodeKind,
+  text: string,
+  width: number = NODE_SIZES[kind].width,
+  hasLinkBadge = false,
+): number {
+  const charsPerLine = Math.max(
+    MIN_CHARS_PER_LINE,
+    Math.floor(textAreaWidth(kind, width) / AVG_CHAR_WIDTH),
+  );
+  const lines = text
+    .split("\n")
+    .reduce((sum, line) => sum + wrappedLineCount(line, charsPerLine), 0);
+  const wanted =
+    BASE_PADDING[kind] +
+    lines * AUTO_LINE_HEIGHT +
+    (hasLinkBadge ? LINK_BADGE_EXTRA_HEIGHT : 0);
+  return Math.max(
+    NODE_SIZES[kind].height,
+    Math.min(MAX_AUTO_HEIGHT, Math.ceil(wanted)),
+  );
+}
+
 /** Horizontal gap between parallel siblings. */
 export const GAP_X = 56;
 /** Vertical gap between a parent and its children / between layers. */
@@ -45,6 +122,18 @@ export function gapsFor(spacing?: DiagramSpacing): SpacingGaps {
 
 /** Drag snapping step when Alt is not held. */
 export const GRID_SIZE = 12;
+
+/** Document-level limits, mirroring the Zod schema in `types.ts`. */
+export const MAX_NODES = 2_000;
+export const MAX_EDGES = 4_000;
+/** Coordinate clamp, mirroring `diagramNodeSchema`. */
+export const MAX_COORD = 1_000_000;
+
+/** Keeps an edit inside the schema range instead of producing an unsavable doc. */
+function clampCoord(value: number, fallback: number): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(MAX_COORD, Math.max(-MAX_COORD, value));
+}
 
 const MAX_PLACEMENT_TRIES = 40;
 
@@ -121,6 +210,7 @@ export function createDefaultDiagram(
         width: rootSize.width,
         height: rootSize.height,
         manualPosition: false,
+        linkedTarget: null,
       },
     ],
     edges: [],
@@ -312,8 +402,9 @@ export function addChildNode(
     x: 0,
     y: 0,
     width: size.width,
-    height: size.height,
+    height: computeNodeHeight(kind, opts.text ?? "Новый блок", size.width, false),
     manualPosition: false,
+    linkedTarget: null,
   };
 
   if (siblings.length === 0) {
@@ -391,8 +482,14 @@ export function addFreeNode(
     x: opts.x ?? bounds.minX,
     y: opts.y ?? bounds.maxY + gaps.gapY,
     width: size.width,
-    height: size.height,
+    height: computeNodeHeight(
+      kind,
+      opts.text ?? "Новый блок",
+      size.width,
+      false,
+    ),
     manualPosition: true,
+    linkedTarget: null,
   };
   next.nodes.push(node);
   return { doc: touch(next), nodeId: node.id };
@@ -468,10 +565,18 @@ export function updateNode(
   const node = findNode(next, nodeId) as DiagramNode;
   const centerX = node.x + node.width / 2;
   const centerY = node.y + node.height / 2;
+  const kindChanged =
+    patch.kind !== undefined && patch.kind !== node.kind;
+  // Text, shape or an attachment can all change the needed height.
+  const autoHeight =
+    patch.height === undefined &&
+    (patch.text !== undefined ||
+      patch.kind !== undefined ||
+      patch.linkedTarget !== undefined);
   let resized = false;
-  if (patch.kind !== undefined && patch.kind !== node.kind) {
-    const size = dimensionsFor(patch.kind);
-    node.kind = patch.kind;
+  if (kindChanged) {
+    const size = dimensionsFor(patch.kind as NodeKind);
+    node.kind = patch.kind as NodeKind;
     node.width = size.width;
     node.height = size.height;
     resized = true;
@@ -480,17 +585,32 @@ export function updateNode(
     node.width = patch.width;
     resized = true;
   }
+  if (patch.text !== undefined) node.text = patch.text;
+  if (patch.color !== undefined) node.color = patch.color;
+  if (patch.linkedTarget !== undefined) node.linkedTarget = patch.linkedTarget;
   if (patch.height !== undefined && patch.height !== node.height) {
     node.height = patch.height;
     resized = true;
+  } else if (autoHeight) {
+    const wanted = computeNodeHeight(
+      node.kind,
+      node.text,
+      node.width,
+      Boolean(node.linkedTarget),
+    );
+    if (wanted !== node.height) {
+      node.height = wanted;
+      resized = true;
+    }
   }
   if (resized && patch.x === undefined && patch.y === undefined) {
-    // A shape change must grow around the same visual center, not the corner.
-    node.x = centerX - node.width / 2;
-    node.y = centerY - node.height / 2;
+    if (kindChanged && patch.text === undefined && patch.linkedTarget === undefined) {
+      // A shape change grows around the same visual center, not the corner.
+      node.x = centerX - node.width / 2;
+      node.y = centerY - node.height / 2;
+    }
+    // A taller block keeps its top edge: text grows downward while typing.
   }
-  if (patch.text !== undefined) node.text = patch.text;
-  if (patch.color !== undefined) node.color = patch.color;
   if (patch.x !== undefined) node.x = patch.x;
   if (patch.y !== undefined) node.y = patch.y;
   if (patch.manualPosition !== undefined) {
@@ -516,13 +636,195 @@ export function deleteNode(
   doc: DiagramDocument,
   nodeId: string,
 ): DiagramDocument {
-  if (findNode(doc, nodeId) === undefined) return doc;
+  return deleteNodes(doc, [nodeId]);
+}
+
+export interface NodeMove {
+  id: string;
+  x: number;
+  y: number;
+}
+
+/** Moves several blocks in one immutable update (a single Undo step). */
+export function moveNodes(
+  doc: DiagramDocument,
+  moves: ReadonlyArray<NodeMove>,
+  snap = true,
+): DiagramDocument {
+  if (moves.length === 0) return doc;
   const next = cloneDocument(doc);
-  next.nodes = next.nodes.filter((node) => node.id !== nodeId);
+  const byId = new Map(next.nodes.map((node) => [node.id, node]));
+  let changed = false;
+  for (const move of moves) {
+    const node = byId.get(move.id);
+    if (node === undefined) continue;
+    const x = clampCoord(
+      snap ? Math.round(move.x / GRID_SIZE) * GRID_SIZE : move.x,
+      node.x,
+    );
+    const y = clampCoord(
+      snap ? Math.round(move.y / GRID_SIZE) * GRID_SIZE : move.y,
+      node.y,
+    );
+    if (node.x === x && node.y === y && node.manualPosition) continue;
+    node.x = x;
+    node.y = y;
+    node.manualPosition = true;
+    changed = true;
+  }
+  return changed ? touch(next) : doc;
+}
+
+/** Bulk recolor or shape change for a multi-selection, in one Undo step. */
+export function updateNodes(
+  doc: DiagramDocument,
+  nodeIds: readonly string[],
+  patch: { color?: NodeColor; kind?: NodeKind },
+): DiagramDocument {
+  if (nodeIds.length === 0) return doc;
+  if (patch.color === undefined && patch.kind === undefined) return doc;
+  const wanted = new Set(nodeIds);
+  const next = cloneDocument(doc);
+  let changed = false;
+  for (const node of next.nodes) {
+    if (!wanted.has(node.id)) continue;
+    if (patch.color !== undefined && node.color !== patch.color) {
+      node.color = patch.color;
+      changed = true;
+    }
+    if (patch.kind !== undefined && node.kind !== patch.kind) {
+      const size = dimensionsFor(patch.kind);
+      const centerX = node.x + node.width / 2;
+      const centerY = node.y + node.height / 2;
+      node.kind = patch.kind;
+      node.width = size.width;
+      node.height = computeNodeHeight(
+        node.kind,
+        node.text,
+        node.width,
+        Boolean(node.linkedTarget),
+      );
+      node.x = centerX - node.width / 2;
+      node.y = centerY - node.height / 2;
+      changed = true;
+    }
+  }
+  return changed ? touch(next) : doc;
+}
+
+/** Removes every listed block plus every edge touching one of them. */
+export function deleteNodes(
+  doc: DiagramDocument,
+  nodeIds: readonly string[],
+): DiagramDocument {
+  if (nodeIds.length === 0) return doc;
+  const wanted = new Set(nodeIds);
+  if (!doc.nodes.some((node) => wanted.has(node.id))) return doc;
+  const next = cloneDocument(doc);
+  next.nodes = next.nodes.filter((node) => !wanted.has(node.id));
   next.edges = next.edges.filter(
-    (edge) => edge.from !== nodeId && edge.to !== nodeId,
+    (edge) => !wanted.has(edge.from) && !wanted.has(edge.to),
   );
   return touch(next);
+}
+
+interface CloneLimits {
+  /** How many nodes may still be added to the document. */
+  maxNodes: number;
+  /** How many edges may still be added to the document. */
+  maxEdges: number;
+  /** Document id the clones land in: a diagram must never link to itself. */
+  targetDiagramId: string;
+}
+
+/** Fresh clones of `nodes`, shifted by `offset`, with edges inside the set. */
+function cloneSelection(
+  nodes: ReadonlyArray<DiagramNode>,
+  edges: ReadonlyArray<DiagramEdge>,
+  offset: { dx: number; dy: number },
+  limits: CloneLimits,
+): { nodes: DiagramNode[]; edges: DiagramEdge[] } {
+  const room = Math.max(0, Math.min(nodes.length, limits.maxNodes));
+  const idMap = new Map<string, string>();
+  const clonedNodes = nodes.slice(0, room).map((node) => {
+    const id = newId("node");
+    idMap.set(node.id, id);
+    const linked = node.linkedTarget ?? null;
+    return {
+      ...node,
+      id,
+      x: clampCoord(node.x + offset.dx, node.x),
+      y: clampCoord(node.y + offset.dy, node.y),
+      manualPosition: true,
+      // Cross-diagram paste must never create a diagram linking to itself.
+      linkedTarget:
+        linked !== null &&
+        linked.kind === "diagram" &&
+        linked.id === limits.targetDiagramId
+          ? null
+          : linked,
+    };
+  });
+  const clonedEdges: DiagramEdge[] = [];
+  const edgeRoom = Math.max(0, limits.maxEdges);
+  for (const edge of edges) {
+    if (clonedEdges.length >= edgeRoom) break;
+    const from = idMap.get(edge.from);
+    const to = idMap.get(edge.to);
+    if (from === undefined || to === undefined) continue;
+    clonedEdges.push({ ...edge, id: newId("edge"), from, to });
+  }
+  return { nodes: clonedNodes, edges: clonedEdges };
+}
+
+/**
+ * Duplicates the selection in place: every block gets a fresh id and only
+ * edges whose both ends are inside the selection are cloned, so external
+ * branches stay attached to the originals.
+ */
+export function duplicateNodes(
+  doc: DiagramDocument,
+  nodeIds: readonly string[],
+  offset: { dx: number; dy: number } = { dx: 36, dy: 36 },
+): { doc: DiagramDocument; nodeIds: string[] } {
+  const wanted = new Set(nodeIds);
+  const sources = doc.nodes.filter((node) => wanted.has(node.id));
+  if (sources.length === 0) return { doc, nodeIds: [] };
+  const cloned = cloneSelection(sources, doc.edges, offset, {
+    maxNodes: MAX_NODES - doc.nodes.length,
+    maxEdges: MAX_EDGES - doc.edges.length,
+    targetDiagramId: doc.id,
+  });
+  if (cloned.nodes.length === 0) return { doc, nodeIds: [] };
+  const next = cloneDocument(doc);
+  next.nodes.push(...cloned.nodes);
+  next.edges.push(...cloned.edges);
+  return { doc: touch(next), nodeIds: cloned.nodes.map((node) => node.id) };
+}
+
+/**
+ * Pastes blocks copied from this or another diagram. Endpoints that are not
+ * part of the clipboard are dropped, so nothing dangles.
+ */
+export function pasteClipboard(
+  doc: DiagramDocument,
+  clipboard: {
+    nodes: ReadonlyArray<DiagramNode>;
+    edges: ReadonlyArray<DiagramEdge>;
+  },
+  offset: { dx: number; dy: number } = { dx: 36, dy: 36 },
+): { doc: DiagramDocument; nodeIds: string[] } {
+  if (clipboard.nodes.length === 0) return { doc, nodeIds: [] };
+  const cloned = cloneSelection(clipboard.nodes, clipboard.edges, offset, {
+    maxNodes: MAX_NODES - doc.nodes.length,
+    maxEdges: MAX_EDGES - doc.edges.length,
+    targetDiagramId: doc.id,
+  });
+  if (cloned.nodes.length === 0) return { doc, nodeIds: [] };
+  const next = cloneDocument(doc);
+  next.nodes.push(...cloned.nodes);
+  next.edges.push(...cloned.edges);
+  return { doc: touch(next), nodeIds: cloned.nodes.map((node) => node.id) };
 }
 
 export function deleteEdge(
@@ -587,10 +889,17 @@ export function autoLayout(doc: DiagramDocument): DiagramDocument {
   const { children, indegree } = adjacency(next);
 
   // Canonical sizes first: groupSpan must measure the sizes layout will use.
+  // Auto-height blocks keep their tall height so multiline text is never
+  // crushed back down to the canonical single-line box.
   for (const node of next.nodes) {
     const size = dimensionsFor(node.kind);
     node.width = size.width;
-    node.height = size.height;
+    node.height = computeNodeHeight(
+      node.kind,
+      node.text,
+      size.width,
+      Boolean(node.linkedTarget),
+    );
   }
 
   // Undirected components, in document order.

@@ -11,7 +11,15 @@ export type InlineToken =
   | { type: "italic"; children: InlineToken[] }
   | { type: "strike"; children: InlineToken[] }
   | { type: "code"; text: string }
-  | { type: "link"; text: string; href: string };
+  | { type: "link"; text: string; href: string }
+  | { type: "wikilink"; target: string; label: string };
+
+/** Something a `[[wiki-link]]` can point at. */
+export interface WikiTarget {
+  kind: "note" | "diagram";
+  id: string;
+  title: string;
+}
 
 export interface MarkdownListItem {
   tokens: InlineToken[];
@@ -37,9 +45,49 @@ export function isSafeUrl(url: string): boolean {
 }
 
 // Link groups exclude nested brackets/parens so a long run of `[` or `[a](`
-// cannot backtrack quadratically (ReDoS).
+// cannot backtrack quadratically (ReDoS). Wiki-links come first and only use
+// strictly negated character classes, so scanning them is linear too.
 const INLINE_PATTERN =
-  /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(__[^_\n]+__)|(~~[^~\n]+~~)|(\*[^*\n]+\*)|((?<![\p{L}\p{N}])_[^_\n]+_(?![\p{L}\p{N}]))|(\[[^\[\]\n]+\]\((?:[^()\n]|\([^()\n]*\))+\))/gu;
+  /(`[^`\n]+`)|(\[\[[^\[\]|\n]+?(?:\|[^\[\]\n]+?)?\]\])|(\*\*[^*\n]+\*\*)|(__[^_\n]+__)|(~~[^~\n]+~~)|(\*[^*\n]+\*)|((?<![\p{L}\p{N}])_[^_\n]+_(?![\p{L}\p{N}]))|(\[[^\[\]\n]+\]\((?:[^()\n]|\([^()\n]*\))+\))/gu;
+
+/** Strips an optional `.md` suffix and surrounding whitespace. */
+function normalizeWikiTitle(value: string): string {
+  return value.trim().replace(/\.md$/iu, "").trim();
+}
+
+/**
+ * Finds the note/diagram a `[[wiki-link]]` points at. Matching is
+ * case-insensitive, ignores surrounding whitespace and an optional `.md`
+ * suffix, and prefers a note when a note and a diagram share a title.
+ */
+export function resolveWikiTarget(
+  target: string,
+  targets: ReadonlyArray<WikiTarget>,
+): WikiTarget | null {
+  const wanted = normalizeWikiTitle(target);
+  if (wanted === "") return null;
+  const wantedLower = wanted.toLowerCase();
+
+  /** Exact-case match wins; a note wins over a diagram on a tie. */
+  const pick = (exact: boolean): WikiTarget | null => {
+    let found: WikiTarget | null = null;
+    for (const entry of targets) {
+      const title = normalizeWikiTitle(entry.title);
+      const same = exact
+        ? title === wanted
+        : title.toLowerCase() === wantedLower;
+      if (!same) continue;
+      if (found === null) {
+        found = entry;
+        continue;
+      }
+      if (found.kind !== "note" && entry.kind === "note") found = entry;
+    }
+    return found;
+  };
+
+  return pick(true) ?? pick(false);
+}
 
 function parseLink(href: string, label: string): InlineToken {
   const safeHref = href.trim();
@@ -61,6 +109,21 @@ export function parseInlineTokens(source: string): InlineToken[] {
     const raw = match[0];
     if (raw.startsWith("`")) {
       tokens.push({ type: "code", text: raw.slice(1, -1) });
+    } else if (raw.startsWith("[[")) {
+      const inner = raw.slice(2, -2);
+      const pipe = inner.indexOf("|");
+      const target = (pipe < 0 ? inner : inner.slice(0, pipe)).trim();
+      const label = (pipe < 0 ? "" : inner.slice(pipe + 1)).trim();
+      if (target === "") {
+        // `[[  ]]` is not a link: keep the literal text.
+        tokens.push({ type: "text", text: raw });
+      } else {
+        tokens.push({
+          type: "wikilink",
+          target,
+          label: label === "" ? target : label,
+        });
+      }
     } else if (raw.startsWith("**") || raw.startsWith("__")) {
       tokens.push({
         type: "bold",

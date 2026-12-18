@@ -31,6 +31,7 @@ function makeDoc(
     width: 184,
     height: kind === "decision" ? 92 : 64,
     manualPosition: false,
+    linkedTarget: null,
   }));
   const edges: DiagramEdge[] = edgeSpecs.map(([from, to, label], index) => ({
     id: `e${index}`,
@@ -655,5 +656,50 @@ describe("diagram spacing in JSON", () => {
     expect(() =>
       parseDiagramJson(exportDiagramJson({ ...doc, spacing: "huge" as never })),
     ).toThrow(/spacing/u);
+  });
+});
+
+describe("linkedTarget in imported JSON", () => {
+  it("round-trips a note and a diagram attachment", () => {
+    const doc = makeDoc([["a", "Старт", "terminal"]], []);
+    (doc.nodes[0] as DiagramNode).linkedTarget = {
+      kind: "note",
+      id: "note_1",
+    };
+    const parsed = parseDiagramJson(exportDiagramJson(doc));
+    expect(parsed.nodes[0]?.linkedTarget).toEqual({
+      kind: "note",
+      id: "note_1",
+    });
+
+    (doc.nodes[0] as DiagramNode).linkedTarget = {
+      kind: "diagram",
+      id: "diag_2",
+    };
+    const again = parseDiagramJson(exportDiagramJson(doc));
+    expect(again.nodes[0]?.linkedTarget).toEqual({
+      kind: "diagram",
+      id: "diag_2",
+    });
+  });
+
+  it("parses legacy nodes without the field as null", () => {
+    const doc = makeDoc([["a", "Старт", "terminal"]], []);
+    const legacy: Record<string, unknown> = JSON.parse(exportDiagramJson(doc));
+    const nodes = legacy.nodes as Array<Record<string, unknown>>;
+    delete (nodes[0] as Record<string, unknown>).linkedTarget;
+    const parsed = parseDiagramJson(JSON.stringify(legacy));
+    expect(parsed.nodes[0]?.linkedTarget).toBeNull();
+  });
+
+  it("rejects a malformed attachment", () => {
+    const doc = makeDoc([["a", "Старт", "terminal"]], []);
+    (doc.nodes[0] as unknown as Record<string, unknown>).linkedTarget = {
+      kind: "folder",
+      id: "",
+    };
+    expect(() =>
+      parseDiagramJson(exportDiagramJson(doc)),
+    ).toThrow(/Некорректная диаграмма/u);
   });
 });

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 import {
+  type WikiTarget,
   prefixMarkdownLines,
   toggleMarkdownCheckbox,
 } from "../markdown.ts";
@@ -25,6 +26,8 @@ type FormatKind = (typeof FORMATS)[number]["kind"];
 export interface StandaloneNoteEditorProps {
   note: NoteDocument;
   saveStatus: NoteSaveStatus;
+  wikiTargets?: ReadonlyArray<WikiTarget>;
+  onOpenWikiLink?: (target: string, resolved: WikiTarget | null) => void;
   onChange: (patch: Partial<Pick<NoteDocument, "title" | "content">>) => void;
   onCopy: () => void;
   onSaveAs: () => void;
@@ -33,12 +36,16 @@ export interface StandaloneNoteEditorProps {
   /** Current left panel state; the toggle only renders when the handler exists. */
   leftPanelOpen?: boolean;
   onToggleLeftPanel?: () => void;
+  /** Opens the full-store search dialog from the note header. */
+  onOpenSearch?: () => void;
 }
 
 /** Full-width Markdown workspace for a standalone `.md` note. */
 export function StandaloneNoteEditor({
   note,
   saveStatus,
+  wikiTargets,
+  onOpenWikiLink,
   onChange,
   onCopy,
   onSaveAs,
@@ -46,6 +53,7 @@ export function StandaloneNoteEditor({
   onClose,
   leftPanelOpen = true,
   onToggleLeftPanel,
+  onOpenSearch,
 }: StandaloneNoteEditorProps) {
   const [view, setView] = useState<NoteView>("edit");
   const [deleteArmed, setDeleteArmed] = useState(false);
@@ -121,12 +129,17 @@ export function StandaloneNoteEditor({
         onToggleCheckbox={(lineIndex) =>
           onChange({ content: toggleMarkdownCheckbox(note.content, lineIndex) })
         }
+        wikiTargets={wikiTargets}
+        onOpenWikiLink={onOpenWikiLink}
       />
     </div>
   );
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div
+      className="flex h-full min-h-0 flex-col"
+      data-flow-no-canvas-select-all=""
+    >
       <header className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2">
         {onToggleLeftPanel === undefined ? null : (
           <ActionTooltip
@@ -171,6 +184,18 @@ export function StandaloneNoteEditor({
         <span className="rounded-full border border-border px-2 py-0.5 text-[11px] text-muted-foreground">
           .md
         </span>
+        {onOpenSearch === undefined ? null : (
+          <ActionTooltip label="Поиск по диаграммам, блокам и заметкам (⌘K)">
+            <button
+              type="button"
+              onClick={onOpenSearch}
+              aria-label="Поиск"
+              className="grid size-8 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              <Icon name="Search" className="size-4" />
+            </button>
+          </ActionTooltip>
+        )}
         <span
           className={cn(
             "hidden items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] sm:inline-flex",

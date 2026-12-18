@@ -204,14 +204,27 @@ function wrapText(text: string, width: number, maxLines: number): string[] {
   return kept;
 }
 
+/** Corner radius of a stadium: never wider than the shape itself. */
+export function terminalRadius(node: {
+  width: number;
+  height: number;
+}): number {
+  return Math.max(0, Math.min(28, node.width / 2, node.height / 2));
+}
+
+function diamondPoints(node: DiagramNode): string {
+  const { x, y, width, height } = node;
+  return `${round(x + width / 2)},${round(y)} ${round(x + width)},${round(y + height / 2)} ${round(x + width / 2)},${round(y + height)} ${round(x)},${round(y + height / 2)}`;
+}
+
 function nodeShape(node: DiagramNode, palette: Palette): string {
   const { x, y, width, height } = node;
   const common = `fill="${palette.fill}" stroke="${palette.stroke}" stroke-width="1.5"`;
   switch (node.kind) {
     case "decision":
-      return `<polygon points="${round(x + width / 2)},${round(y)} ${round(x + width)},${round(y + height / 2)} ${round(x + width / 2)},${round(y + height)} ${round(x)},${round(y + height / 2)}" ${common} />`;
+      return `<polygon points="${diamondPoints(node)}" ${common} />`;
     case "terminal":
-      return `<rect x="${round(x)}" y="${round(y)}" width="${round(width)}" height="${round(height)}" rx="${round(height / 2)}" ${common} />`;
+      return `<rect x="${round(x)}" y="${round(y)}" width="${round(width)}" height="${round(height)}" rx="${round(terminalRadius(node))}" ${common} />`;
     case "note":
       return `<rect x="${round(x)}" y="${round(y)}" width="${round(width)}" height="${round(height)}" rx="6" ${common} stroke-dasharray="7 5" />`;
     case "process":
@@ -271,6 +284,10 @@ export function toStandaloneSvg(
   parts.push(`<title>${escapeXml(doc.title)}</title>`);
   const clipPaths = doc.nodes
     .map((node, index) => {
+      // A diamond must clip text to its diagonal sides, never to a box.
+      if (node.kind === "decision") {
+        return `<clipPath id="flow-clip-${index}"><polygon points="${diamondPoints(node)}" /></clipPath>`;
+      }
       // Tiny imported blocks must not produce a negative-size clip rect.
       const padX = Math.min(6, node.width / 4);
       const padY = Math.min(6, node.height / 4);

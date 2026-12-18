@@ -4,9 +4,17 @@ import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import type { RenderedSlot } from "@get-bb/plugin-sdk/testing/app";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createDefaultDiagram } from "../src/graph.ts";
+import { searchStore } from "../src/search.ts";
+import {
+  shapePath,
+  terminalShapeRadius,
+} from "../src/ui/DiagramCanvas.tsx";
+import { highlightSnippet } from "../src/ui/SearchModal.tsx";
+import type { DiagramStore } from "../src/storage-backend.ts";
 import {
   type DiagramDocument,
   type DiagramFolder,
+  type DiagramNode,
   type DiagramSummary,
   type NoteDocument,
   type NoteSummary,
@@ -71,10 +79,19 @@ function mount(
     settingsResolvedDir?: string;
     fsListFailPaths?: string[];
     noteGetDelayById?: Record<string, number>;
+    firstNodePatch?: Partial<DiagramDocument["nodes"][number]>;
   } = {},
 ): Mounted {
+  const baseFirst = createDefaultDiagram("Первая", "diag_a");
   const first: DiagramDocument = {
-    ...createDefaultDiagram("Первая", "diag_a"),
+    ...baseFirst,
+    nodes:
+      options.firstNodePatch === undefined
+        ? baseFirst.nodes
+        : baseFirst.nodes.map((node) => ({
+            ...node,
+            ...options.firstNodePatch,
+          })),
     notes: options.diagramNotes ?? "",
     folderId: options.diagramFolderId ?? null,
   };
@@ -127,6 +144,21 @@ function mount(
         notes_delete: ({ id }: { id: string }) => ({
           removed: noteDocs.delete(id),
         }),
+        search_store: async ({
+          query,
+          limit,
+        }: {
+          query: string;
+          limit?: number;
+        }) => {
+          const store = {
+            listDiagrams: async () => summaries(),
+            getDiagram: async (id: string) => docs.get(id) ?? null,
+            listNotes: async () => noteSummaries(),
+            getNote: async (id: string) => noteDocs.get(id) ?? null,
+          } as unknown as DiagramStore;
+          return { hits: await searchStore(store, query, limit ?? 50) };
+        },
         notes_move_folder: ({
           id,
           folderId,
@@ -2000,5 +2032,626 @@ describe("collapsible left and right panels", () => {
     } finally {
       restore();
     }
+  });
+});
+
+describe("full-store search UI", () => {
+  it("opens with ⌘K, searches blocks and selects the hit block", async () => {
+    const mounted = mount();
+    await mounted.slot.findByRole("button", { name: "Блок: Старт" });
+
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const input = await mounted.slot.findByLabelText("Строка поиска");
+    fireEvent.change(input, { target: { value: "Старт" } });
+
+    const hit = await mounted.slot.findByRole("option", {
+      name: "Первая — Блок",
+    });
+    fireEvent.click(hit);
+
+    await waitFor(() => {
+      expect(mounted.slot.queryByLabelText("Строка поиска")).toBeNull();
+    });
+    await waitFor(() => {
+      expect(
+        mounted.slot
+          .getByRole("button", { name: "Блок: Старт" })
+          .getAttribute("aria-pressed"),
+      ).toBe("true");
+    });
+    expect(rpcCalls(mounted.slot, "search_store").length).toBeGreaterThan(0);
+  });
+
+  it("opens from the sidebar, shows folder badges and closes on Escape", async () => {
+    const mounted = mount({
+      folders: [FOLDER],
+      diagramFolderId: FOLDER.id,
+      diagramNotes: "- [ ] Проверить сценарий",
+    });
+    fireEvent.click(await mounted.slot.findByLabelText("Поиск…"));
+    const input = await mounted.slot.findByLabelText("Строка поиска");
+    fireEvent.change(input, { target: { value: "проверить" } });
+
+    const hit = await mounted.slot.findByRole("option", {
+      name: "Первая — Заметки схемы",
+    });
+    expect(hit.textContent).toContain(FOLDER.name);
+
+    fireEvent.keyDown(input, { key: "Escape" });
+    await waitFor(() => {
+      expect(mounted.slot.queryByLabelText("Строка поиска")).toBeNull();
+    });
+  });
+
+  it("is reachable from the header when the left panel is collapsed", async () => {
+    const mounted = mount();
+    await mounted.slot.findByRole("button", { name: "Блок: Старт" });
+    fireEvent.click(mounted.slot.getByLabelText("Скрыть левую панель"));
+    await waitFor(() => {
+      expect(
+        mounted.slot.queryByLabelText("Список диаграмм и папок"),
+      ).toBeNull();
+    });
+
+    fireEvent.click(mounted.slot.getByLabelText("Поиск"));
+    expect(await mounted.slot.findByLabelText("Строка поиска")).toBeTruthy();
+  });
+
+  it("works while a standalone .md note is open", async () => {
+    const mounted = mount({ standaloneNotes: [NOTE] });
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+    );
+    await mounted.slot.findByLabelText("Текст заметки Markdown");
+
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const input = await mounted.slot.findByLabelText("Строка поиска");
+    fireEvent.change(input, { target: { value: "Идеи" } });
+    expect(
+      await mounted.slot.findByRole("option", { name: "Идеи — Заметка .md" }),
+    ).toBeTruthy();
+  });
+
+  it("navigates hits with the keyboard", async () => {
+    const mounted = mount();
+    await mounted.slot.findByRole("button", { name: "Блок: Старт" });
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const input = await mounted.slot.findByLabelText("Строка поиска");
+    fireEvent.change(input, { target: { value: "Старт" } });
+
+    await mounted.slot.findByRole("option", { name: "Первая — Блок" });
+    // ↓ ↓ wraps to the first hit, ↑ goes back one, ↓ again opens the second.
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() => {
+      expect(mounted.slot.queryByLabelText("Строка поиска")).toBeNull();
+    });
+    await waitFor(() => {
+      expect(
+        mounted.slot
+          .getByRole("button", { name: "Блок: Старт" })
+          .getAttribute("aria-pressed"),
+      ).toBe("true");
+    });
+  });
+});
+
+describe("multi-select and clipboard", () => {
+  async function selectTwo(mounted: Mounted): Promise<void> {
+    await selectRoot(mounted);
+    fireEvent.click(
+      await mounted.slot.findByRole("button", { name: "Добавить ветку" }),
+    );
+    const child = await mounted.slot.findByRole("button", {
+      name: "Блок: Новый блок",
+    });
+    fireEvent.pointerDown(child, {
+      button: 0,
+      pointerId: 12,
+      shiftKey: true,
+    });
+  }
+
+  it("supports bulk recolor, duplicate, copy/paste and multi delete", async () => {
+    const mounted = mount();
+    await selectTwo(mounted);
+
+    expect(
+      mounted.slot
+        .getByRole("button", { name: "Блок: Новый блок" })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(mounted.slot.getByText("Выбрано: 2")).toBeTruthy();
+
+    fireEvent.click(mounted.slot.getByLabelText("Цвет выбранных: Красный"));
+    await waitFor(
+      () => {
+        const last = mounted.saves.at(-1);
+        expect(last?.nodes.filter((node) => node.color === "red")).toHaveLength(
+          2,
+        );
+      },
+      { timeout: 4_000 },
+    );
+
+    fireEvent.keyDown(window, { key: "d", metaKey: true });
+    await waitFor(
+      () => {
+        const last = mounted.saves.at(-1);
+        expect(last?.nodes).toHaveLength(4);
+        expect(last?.edges).toHaveLength(2);
+      },
+      { timeout: 4_000 },
+    );
+
+    // One Undo removes the whole duplicated pair.
+    fireEvent.click(mounted.slot.getByLabelText("Отменить (⌘Z)"));
+    await waitFor(
+      () => {
+        expect(mounted.saves.at(-1)?.nodes).toHaveLength(2);
+      },
+      { timeout: 4_000 },
+    );
+
+    fireEvent.keyDown(window, { key: "a", metaKey: true });
+    fireEvent.keyDown(window, { key: "c", metaKey: true });
+    fireEvent.keyDown(window, { key: "v", metaKey: true });
+    await waitFor(
+      () => {
+        const last = mounted.saves.at(-1);
+        expect(last?.nodes).toHaveLength(4);
+        expect(last?.edges).toHaveLength(2);
+      },
+      { timeout: 4_000 },
+    );
+
+    fireEvent.keyDown(window, { key: "Delete" });
+    await waitFor(
+      () => {
+        expect(mounted.saves.at(-1)?.nodes).toHaveLength(2);
+      },
+      { timeout: 4_000 },
+    );
+    fireEvent.click(mounted.slot.getByLabelText("Отменить (⌘Z)"));
+    await waitFor(
+      () => {
+        expect(mounted.saves.at(-1)?.nodes).toHaveLength(4);
+      },
+      { timeout: 4_000 },
+    );
+  });
+
+  it("selects blocks with a Shift+drag marquee", async () => {
+    const mounted = mount();
+    await mounted.slot.findByRole("button", { name: "Блок: Старт" });
+    const canvas = mounted.slot.getByRole("application", {
+      name: "Холст диаграммы",
+    });
+
+    fireEvent.pointerDown(canvas, {
+      button: 0,
+      pointerId: 21,
+      clientX: 30,
+      clientY: 30,
+      shiftKey: true,
+    });
+    fireEvent.pointerMove(canvas, {
+      pointerId: 21,
+      clientX: 400,
+      clientY: 400,
+    });
+    expect(canvas.querySelector("[data-flow-marquee]")).not.toBeNull();
+    fireEvent.pointerUp(canvas, {
+      pointerId: 21,
+      clientX: 400,
+      clientY: 400,
+    });
+
+    await waitFor(() => {
+      expect(
+        mounted.slot
+          .getByRole("button", { name: "Блок: Старт" })
+          .getAttribute("aria-pressed"),
+      ).toBe("true");
+    });
+  });
+
+  it("draws a marquee from the select-mode toolbar", async () => {
+    const mounted = mount();
+    await mounted.slot.findByRole("button", { name: "Блок: Старт" });
+    fireEvent.click(
+      mounted.slot.getByLabelText("Режим выделения рамкой"),
+    );
+    expect(
+      mounted.slot
+        .getByLabelText("Режим выделения рамкой")
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+
+    const canvas = mounted.slot.getByRole("application", {
+      name: "Холст диаграммы",
+    });
+    fireEvent.pointerDown(canvas, {
+      button: 0,
+      pointerId: 22,
+      clientX: 10,
+      clientY: 10,
+    });
+    fireEvent.pointerMove(canvas, {
+      pointerId: 22,
+      clientX: 400,
+      clientY: 400,
+    });
+    fireEvent.pointerUp(canvas, {
+      pointerId: 22,
+      clientX: 400,
+      clientY: 400,
+    });
+
+    await waitFor(() => {
+      expect(
+        mounted.slot
+          .getByRole("button", { name: "Блок: Старт" })
+          .getAttribute("aria-pressed"),
+      ).toBe("true");
+    });
+  });
+});
+
+describe("wiki-links in the UI", () => {
+  it("opens an existing .md note from the diagram notes preview", async () => {
+    const restore = stubMatchMedia(true);
+    try {
+      const mounted = mount({
+        diagramNotes: "См. [[Идеи]]",
+        standaloneNotes: [NOTE],
+      });
+      fireEvent.click(await mounted.slot.findByText("Просмотр"));
+      fireEvent.click(
+        await mounted.slot.findByLabelText("Открыть «Идеи»"),
+      );
+      await waitFor(() => {
+        expect(
+          mounted.slot.getByLabelText("Текст заметки Markdown"),
+        ).toBeTruthy();
+      });
+    } finally {
+      restore();
+    }
+  });
+
+  it("creates a new .md note for an unresolved link", async () => {
+    const mounted = mount({ diagramNotes: "См. [[Новая спека.md]]" });
+    await mounted.slot.findByRole("button", { name: "Блок: Старт" });
+    fireEvent.click(mounted.slot.getByLabelText("Заметки Markdown"));
+    fireEvent.click(await mounted.slot.findByText("Просмотр"));
+    fireEvent.click(
+      await mounted.slot.findByLabelText(
+        "Создать заметку «Новая спека».md и открыть",
+      ),
+    );
+
+    await waitFor(() => {
+      expect(mounted.noteSaves.at(-1)?.title).toBe("Новая спека");
+    });
+    await waitFor(() => {
+      expect(mounted.slot.getByLabelText("Текст заметки Markdown")).toBeTruthy();
+    });
+  });
+});
+
+describe("block attachments", () => {
+  it("attaches a .md note through the picker and opens it from the badge", async () => {
+    const mounted = mount({ standaloneNotes: [NOTE] });
+    await selectRoot(mounted);
+
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Привязать заметку или схему"),
+    );
+    const dialog = await mounted.slot.findByRole("dialog", {
+      name: "Привязать заметку или диаграмму к блоку",
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Идеи" }));
+
+    await waitFor(
+      () => {
+        expect(mounted.saves.at(-1)?.nodes[0]?.linkedTarget).toEqual({
+          kind: "note",
+          id: "note_1",
+        });
+      },
+      { timeout: 4_000 },
+    );
+
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Открыть привязанную «Идеи»"),
+    );
+    await waitFor(() => {
+      expect(mounted.slot.getByLabelText("Текст заметки Markdown")).toBeTruthy();
+    });
+  });
+
+  it("creates a note from the picker and links it to the block", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Привязать заметку или схему"),
+    );
+    const dialog = await mounted.slot.findByRole("dialog", {
+      name: "Привязать заметку или диаграмму к блоку",
+    });
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: /Создать заметку «Старт»\.md и привязать/u,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(mounted.noteSaves.at(-1)?.title).toBe("Старт");
+    });
+    await waitFor(
+      () => {
+        expect(mounted.saves.at(-1)?.nodes[0]?.linkedTarget).toEqual({
+          kind: "note",
+          id: mounted.noteSaves.at(-1)?.id,
+        });
+      },
+      { timeout: 4_000 },
+    );
+  });
+});
+
+describe("review regressions: canvas and badges", () => {
+  it("opens the link picker from a broken badge on an unselected block", async () => {
+    const mounted = mount({
+      firstNodePatch: {
+        linkedTarget: { kind: "note", id: "note_gone" },
+      },
+    });
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Ссылка блока «Старт» не найдена"),
+    );
+    expect(
+      await mounted.slot.findByRole("dialog", {
+        name: "Привязать заметку или диаграмму к блоку",
+      }),
+    ).toBeTruthy();
+  });
+
+  it("scrolls the inline editor for long text", async () => {
+    const mounted = mount();
+    const node = await mounted.slot.findByRole("button", {
+      name: "Блок: Старт",
+    });
+    fireEvent.doubleClick(node);
+    const textarea = await mounted.slot.findByLabelText("Текст блока");
+    expect(textarea.className).toContain("overflow-y-auto");
+  });
+
+  it("cancels a marquee on pointercancel instead of selecting", async () => {
+    const mounted = mount();
+    await mounted.slot.findByRole("button", { name: "Блок: Старт" });
+    const canvas = mounted.slot.getByRole("application", {
+      name: "Холст диаграммы",
+    });
+    fireEvent.pointerDown(canvas, {
+      button: 0,
+      pointerId: 31,
+      clientX: 10,
+      clientY: 10,
+      shiftKey: true,
+    });
+    fireEvent.pointerMove(canvas, {
+      pointerId: 31,
+      clientX: 400,
+      clientY: 400,
+    });
+    fireEvent.pointerCancel(canvas, { pointerId: 31 });
+
+    expect(
+      mounted.slot
+        .getByRole("button", { name: "Блок: Старт" })
+        .getAttribute("aria-pressed"),
+    ).toBe("false");
+  });
+
+  it("narrows a multi-selection on a plain click inside it", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    fireEvent.click(
+      await mounted.slot.findByRole("button", { name: "Добавить ветку" }),
+    );
+    const child = await mounted.slot.findByRole("button", {
+      name: "Блок: Новый блок",
+    });
+    fireEvent.pointerDown(child, { button: 0, pointerId: 41, shiftKey: true });
+    expect(child.getAttribute("aria-pressed")).toBe("true");
+
+    const root = mounted.slot.getByRole("button", { name: "Блок: Старт" });
+    fireEvent.pointerDown(root, { button: 0, pointerId: 42 });
+    fireEvent.pointerUp(root, { button: 0, pointerId: 42 });
+
+    expect(root.getAttribute("aria-pressed")).toBe("true");
+    expect(
+      mounted.slot
+        .getByRole("button", { name: "Блок: Новый блок" })
+        .getAttribute("aria-pressed"),
+    ).toBe("false");
+  });
+
+  it("keeps the multi toolbar one line", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    fireEvent.click(
+      await mounted.slot.findByRole("button", { name: "Добавить ветку" }),
+    );
+    const child = await mounted.slot.findByRole("button", {
+      name: "Блок: Новый блок",
+    });
+    fireEvent.pointerDown(child, { button: 0, pointerId: 43, shiftKey: true });
+    const toolbar = document.querySelector(
+      "[data-flow-multi-toolbar]",
+    ) as HTMLElement;
+    expect(toolbar.className).toContain("w-max");
+    expect(toolbar.className).toContain("whitespace-nowrap");
+  });
+});
+
+describe("review regressions: search navigation and hotkeys", () => {
+  it("keeps the Undo stack when a search hit is already open", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    fireEvent.click(
+      await mounted.slot.findByRole("button", { name: "Добавить ветку" }),
+    );
+    const getsBefore = rpcCalls(mounted.slot, "diagrams_get").length;
+
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const input = await mounted.slot.findByLabelText("Строка поиска");
+    fireEvent.change(input, { target: { value: "Старт" } });
+    fireEvent.click(
+      await mounted.slot.findByRole("option", { name: "Первая — Блок" }),
+    );
+
+    await waitFor(() => {
+      expect(
+        mounted.slot
+          .getByRole("button", { name: "Блок: Старт" })
+          .getAttribute("aria-pressed"),
+      ).toBe("true");
+    });
+    // No reload: the document (and its history) stayed exactly as it was.
+    expect(rpcCalls(mounted.slot, "diagrams_get")).toHaveLength(getsBefore);
+    expect(
+      (mounted.slot.getByLabelText("Отменить (⌘Z)") as HTMLButtonElement)
+        .disabled,
+    ).toBe(false);
+  });
+
+  it("does not edit the canvas while the search modal is open", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    await mounted.slot.findByLabelText("Строка поиска");
+
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(
+      mounted.slot.getByRole("button", { name: "Блок: Старт" }),
+    ).toBeTruthy();
+  });
+
+  it("closes search on Escape from a result button", async () => {
+    const mounted = mount();
+    await mounted.slot.findByRole("button", { name: "Блок: Старт" });
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const input = await mounted.slot.findByLabelText("Строка поиска");
+    fireEvent.change(input, { target: { value: "Старт" } });
+    const hit = await mounted.slot.findByRole("option", {
+      name: "Первая — Блок",
+    });
+
+    fireEvent.keyDown(hit, { key: "Escape" });
+    await waitFor(() => {
+      expect(mounted.slot.queryByLabelText("Строка поиска")).toBeNull();
+    });
+  });
+
+  it("honours the Russian keyboard layout", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+
+    // "л" on ЙЦУКЕН is the physical K key.
+    fireEvent.keyDown(window, {
+      key: "л",
+      code: "KeyK",
+      metaKey: true,
+    });
+    await mounted.slot.findByLabelText("Строка поиска");
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(mounted.slot.queryByLabelText("Строка поиска")).toBeNull();
+    });
+
+    // "в" on ЙЦУКЕН is the physical D key.
+    fireEvent.keyDown(window, {
+      key: "в",
+      code: "KeyD",
+      metaKey: true,
+    });
+    await waitFor(
+      () => {
+        expect(mounted.saves.at(-1)?.nodes).toHaveLength(2);
+      },
+      { timeout: 4_000 },
+    );
+  });
+
+  it("opens search from the standalone note header", async () => {
+    const mounted = mount({ standaloneNotes: [NOTE] });
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
+    );
+    await mounted.slot.findByLabelText("Текст заметки Markdown");
+    fireEvent.click(mounted.slot.getByLabelText("Поиск"));
+    expect(await mounted.slot.findByLabelText("Строка поиска")).toBeTruthy();
+  });
+});
+
+describe("review regressions: wiki-link safety", () => {
+  it("truncates an over-long wiki title before saving the note", async () => {
+    const longTitle = "Д".repeat(250);
+    const mounted = mount({ diagramNotes: `См. [[${longTitle}]]` });
+    await mounted.slot.findByRole("button", { name: "Блок: Старт" });
+    fireEvent.click(mounted.slot.getByLabelText("Заметки Markdown"));
+    fireEvent.click(await mounted.slot.findByText("Просмотр"));
+    fireEvent.click(
+      await mounted.slot.findByLabelText(
+        `Создать заметку «${longTitle}».md и открыть`,
+      ),
+    );
+
+    await waitFor(() => {
+      expect(mounted.noteSaves).toHaveLength(1);
+    });
+    expect(mounted.noteSaves[0]?.title).toHaveLength(200);
+  });
+});
+
+describe("review regressions: snippet highlight", () => {
+  it("highlights the exact characters after a length-changing lowercase", () => {
+    const parts = highlightSnippet("İstanbul Оплата заказа", "оплата");
+    const matched = parts.filter((part) => part.match).map((part) => part.text);
+    expect(matched).toEqual(["Оплата"]);
+    expect(parts.map((part) => part.text).join("")).toBe(
+      "İstanbul Оплата заказа",
+    );
+  });
+
+  it("matches through extra spaces in the query", () => {
+    const parts = highlightSnippet("начало оплата конец", "оплата   конец");
+    expect(parts.filter((part) => part.match).map((part) => part.text)).toEqual([
+      "оплата конец",
+    ]);
+  });
+});
+
+describe("review regressions: terminal shape", () => {
+  it("caps the stadium radius on tall auto-height blocks", () => {
+    expect(terminalShapeRadius(160, 56)).toBe(28);
+    expect(terminalShapeRadius(160, 420)).toBe(28);
+
+    const node = {
+      ...(createDefaultDiagram("Схема", "diag_1").nodes[0] as DiagramNode),
+      kind: "terminal" as const,
+      width: 160,
+      height: 420,
+    };
+    const path = shapePath(node);
+    expect(path).toContain("A 28 28");
+    expect(path).not.toContain("A 210 210");
+    expect(path).not.toContain("-");
   });
 });

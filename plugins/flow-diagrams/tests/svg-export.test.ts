@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   computeEdgePath,
   escapeXml,
+  terminalRadius,
   toStandaloneSvg,
 } from "../src/svg-export.ts";
 import type { DiagramDocument, DiagramNode, NodeKind } from "../src/types.ts";
@@ -25,6 +26,7 @@ function node(
     width,
     height,
     manualPosition: false,
+    linkedTarget: null,
   };
 }
 
@@ -233,5 +235,35 @@ describe("tiny imported nodes", () => {
     expect(svg).not.toContain('height="-');
     expect(svg).toMatch(/width="1"/u);
     expect(svg).toMatch(/height="1"/u);
+  });
+});
+
+describe("terminal shape on tall auto-height blocks", () => {
+  it("clamps the stadium radius instead of self-intersecting", () => {
+    expect(terminalRadius({ width: 160, height: 56 })).toBe(28);
+    expect(terminalRadius({ width: 160, height: 420 })).toBe(28);
+    expect(terminalRadius({ width: 40, height: 40 })).toBe(20);
+
+    const doc = makeDoc({
+      nodes: [node("tall", "Много\nстрок\nтекста\nв\nблоке", "terminal", 0, 0, 160, 420)],
+      edges: [],
+    });
+    const svg = toStandaloneSvg(doc);
+    expect(svg).toContain('rx="28"');
+    expect(svg).not.toContain('rx="210"');
+    // The capsule stays inside its own box.
+    expect(svg).toContain('width="160" height="420"');
+  });
+});
+
+describe("decision clipping", () => {
+  it("clips text to the diamond polygon, not a rectangle", () => {
+    const doc = makeDoc({
+      nodes: [node("d", "Условие", "decision", 0, 0, 184, 92)],
+      edges: [],
+    });
+    const svg = toStandaloneSvg(doc);
+    expect(svg).toContain('<clipPath id="flow-clip-0"><polygon');
+    expect(svg).not.toContain('<clipPath id="flow-clip-0"><rect');
   });
 });

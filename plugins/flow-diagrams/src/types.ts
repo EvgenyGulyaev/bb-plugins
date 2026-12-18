@@ -28,6 +28,16 @@ export const DIAGRAM_SPACINGS = ["compact", "normal", "relaxed"] as const;
 export type DiagramSpacing = (typeof DIAGRAM_SPACINGS)[number];
 export const diagramSpacingSchema = z.enum(DIAGRAM_SPACINGS);
 
+/** A `.md` note or another diagram attached to a block. */
+export const nodeLinkTargetSchema = z
+  .object({
+    kind: z.enum(["note", "diagram"]),
+    id: z.string().min(1).max(160),
+  })
+  .strict();
+
+export type NodeLinkTarget = z.infer<typeof nodeLinkTargetSchema>;
+
 export const diagramNodeSchema = z
   .object({
     id: z.string().min(1).max(80),
@@ -40,6 +50,8 @@ export const diagramNodeSchema = z
     height: z.number().positive().max(4_000),
     /** True once a person dragged the block: layout stops repositioning it. */
     manualPosition: z.boolean(),
+    // Added after V3: old documents parse cleanly with no attachment.
+    linkedTarget: nodeLinkTargetSchema.nullable().optional().default(null),
   })
   .strict();
 

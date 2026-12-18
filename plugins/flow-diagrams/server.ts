@@ -19,6 +19,7 @@ import {
   isPathInsideRoot,
 } from "./src/fs-storage.ts";
 import { assertValidDiagramGraph } from "./src/graph.ts";
+import { searchHitSchema, searchStore } from "./src/search.ts";
 import {
   createKvStore,
   migrateStore,
@@ -123,6 +124,15 @@ export const rpcContract = defineRpcContract({
       })
       .strict(),
     output: z.object({ note: noteDocumentSchema }),
+  },
+  search_store: {
+    input: z
+      .object({
+        query: z.string().max(200),
+        limit: z.number().int().min(1).max(100).optional(),
+      })
+      .strict(),
+    output: z.object({ hits: z.array(searchHitSchema) }),
   },
   settings_get: {
     input: z.null(),
@@ -436,6 +446,11 @@ export default async function plugin(bb: BbPluginApi) {
         folderId: note.folderId,
       });
       return { note };
+    },
+    async search_store({ query, limit }) {
+      // Goes through the active store, so KV and disk modes behave identically.
+      const store = await requireStore();
+      return { hits: await searchStore(store, query, limit ?? 50) };
     },
     async settings_get() {
       return buildSettingsState();

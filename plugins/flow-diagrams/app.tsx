@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent, ReactElement } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -20,13 +20,22 @@ import {
   createDefaultDiagram,
   deleteEdge,
   deleteNode,
-  moveNode,
+  deleteNodes,
+  duplicateNodes,
+  moveNodes,
   newDiagramId,
+  pasteClipboard,
   setDiagramSpacing,
   updateEdge,
   updateNode,
+  updateNodes,
 } from "./src/graph.ts";
-import { toggleMarkdownCheckbox } from "./src/markdown.ts";
+import {
+  type WikiTarget,
+  resolveWikiTarget,
+  toggleMarkdownCheckbox,
+} from "./src/markdown.ts";
+import type { SearchHit } from "./src/search.ts";
 import {
   buildExportPayload,
   type ExportFormat,
@@ -37,9 +46,12 @@ import {
 } from "./src/save-file.ts";
 import {
   type DiagramDocument,
+  type DiagramEdge,
   type DiagramFolder,
+  type DiagramNode,
   type DiagramSpacing,
   type DiagramSummary,
+  type NodeLinkTarget,
   type NoteDocument,
   type NoteSummary,
   summarizeDiagram,
@@ -53,6 +65,7 @@ import {
   type NotesMode,
   type RightPanel,
 } from "./src/ui/NotesDrawer.tsx";
+import { SearchModal } from "./src/ui/SearchModal.tsx";
 import { ActionTooltip } from "./src/ui/Tooltip.tsx";
 import {
   StandaloneNoteEditor,
@@ -157,6 +170,18 @@ const EXPORTS: ReadonlyArray<{
     hint: "Документ для повторного импорта",
   },
 ];
+
+/**
+ * Shortcut matcher that works on non-Latin layouts: `⌘C` reports `key: "с"` on
+ * the Russian ЙЦУКЕН layout but always `code: "KeyC"`.
+ */
+function isShortcutKey(
+  event: KeyboardEvent,
+  code: string,
+  letter: string,
+): boolean {
+  return event.code === code || event.key.toLowerCase() === letter;
+}
 
 function reportMessage(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
@@ -306,9 +331,14 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
   const [storageState, setStorageState] = useState<StorageState | null>(null);
   const [storageModalOpen, setStorageModalOpen] = useState(false);
   const [editor, setEditor] = useState<EditorState | null>(null);
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [connectingFrom, setConnectingFrom] = useState<string | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [focusNodeRequest, setFocusNodeRequest] = useState<{
+    nodeId: string;
+    seq: number;
+  } | null>(null);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
   const [error, setError] = useState<string | null>(null);
   const narrowViewport = useBelowBreakpoint(640);
@@ -437,6 +467,7 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
       if (
         storageModalOpen ||
         savePayload !== null ||
+        searchOpen ||
         exportOpen ||
         moveMenuFor !== null ||
         renamingRow !== null ||
@@ -467,6 +498,7 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
     leftPanelOpen,
     storageModalOpen,
     savePayload,
+    searchOpen,
     exportOpen,
     moveMenuFor,
     renamingRow,
@@ -498,6 +530,12 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
   const rowRenameEscapeRef = useRef(false);
   const rowRenameBusyRef = useRef(false);
   const rowClickTimerRef = useRef<number | null>(null);
+  const clipboardRef = useRef<{
+    nodes: DiagramNode[];
+    edges: DiagramEdge[];
+  } | null>(null);
+  const pasteCountRef = useRef(0);
+  const focusSeqRef = useRef(0);
 
   const updateSaveStatus = useCallback((status: SaveStatus) => {
     saveStatusRef.current = status;
@@ -525,7 +563,7 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
   }, []);
 
   const clearSelection = useCallback(() => {
-    setSelectedNodeId(null);
+    setSelectedNodeIds([]);
     setSelectedEdgeId(null);
     setConnectingFrom(null);
   }, []);
@@ -573,6 +611,18 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
     }
     setTitleDraft(doc.title);
   }, [doc?.id, doc?.title]);
+
+  // Undo, a remote reload or a paste can remove selected blocks: only keep the
+  // ids that still exist, so shortcuts never act on a ghost selection.
+  useEffect(() => {
+    if (doc === null) return;
+    setSelectedNodeIds((previous) => {
+      if (previous.length === 0) return previous;
+      const existing = new Set(doc.nodes.map((node) => node.id));
+      const next = previous.filter((id) => existing.has(id));
+      return next.length === previous.length ? previous : next;
+    });
+  }, [doc]);
 
   useEffect(() => {
     if (pendingDeleteId === null) return;
@@ -723,16 +773,16 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
     async (
       id: string,
       options: { silent?: boolean; navigate?: boolean } = {},
-    ) => {
+    ): Promise<boolean> => {
       const canLeave = await flushAll();
-      if (!canLeave) return;
+      if (!canLeave) return false;
       const seq = ++loadSeqRef.current;
       if (options.silent !== true) noteLoadSeqRef.current += 1;
       saveSeqRef.current += 1;
       try {
         const result = await rpc.call("diagrams_get", { id });
-        if (seq !== loadSeqRef.current) return;
-        if (options.silent === true && dirtyRef.current) return;
+        if (seq !== loadSeqRef.current) return false;
+        if (options.silent === true && dirtyRef.current) return false;
         lastSavedDocRef.current = result.diagram;
         pendingSaveRef.current = null;
         clearDebounce();
@@ -749,9 +799,11 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
         if (options.navigate === true) {
           navigate.toPluginPanel(PANEL_PATH, { subPath: id });
         }
+        return true;
       } catch (cause) {
-        if (seq !== loadSeqRef.current) return;
+        if (seq !== loadSeqRef.current) return false;
         if (options.silent !== true) report(cause);
+        return false;
       }
     },
     [
@@ -1385,33 +1437,178 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
     [flushAll, rpc, clearNoteDebounce, report, narrowViewport, setLeftPanelOpen],
   );
 
-  const createNote = useCallback(
-    async (folderId: string | null = null) => {
+  /** Creates and stores a standalone note; returns it so callers can link it. */
+  const createNoteRecord = useCallback(
+    async (
+      title: string,
+      folderId: string | null,
+    ): Promise<NoteDocument | null> => {
       const canLeave = await flushAll();
-      if (!canLeave) return;
+      if (!canLeave) return null;
+      const trimmed = title.trim();
+      // `noteDocumentSchema.title` is `max(200)`: an over-long wiki-link or a
+      // pasted block title must never produce an unsavable note.
+      const normalized = (trimmed === "" ? "Новая заметка" : trimmed).slice(
+        0,
+        200,
+      );
       const now = Date.now();
       const note: NoteDocument = {
         id: `note_${now.toString(36)}${Math.random().toString(36).slice(2, 8)}`,
-        title: "Новая заметка",
-        content: "# Новая заметка\n",
+        title: normalized,
+        content: `# ${normalized}\n`,
         folderId,
         createdAt: now,
         updatedAt: now,
       };
       try {
         const saved = await rpc.call("notes_save", { note });
-        setNotes((previous) => [summarizeNote(saved.note), ...previous]);
-        lastSavedNoteRef.current = saved.note;
-        noteDirtyRef.current = false;
-        setNoteSaveStatus("saved");
-        setActiveNote(saved.note);
-        // Reveal the new note instead of leaving it behind the overlay.
-        if (narrowViewport) setLeftPanelOpen(false);
+        setNotes((previous) => [
+          summarizeNote(saved.note),
+          ...previous.filter((entry) => entry.id !== saved.note.id),
+        ]);
+        return saved.note;
       } catch (cause) {
         report(cause);
+        return null;
       }
     },
-    [flushAll, rpc, report, narrowViewport, setLeftPanelOpen],
+    [flushAll, rpc, report],
+  );
+
+  /** Makes a freshly created note the active one with a clean save baseline. */
+  const revealNote = useCallback(
+    (note: NoteDocument) => {
+      // A slow `notes_get` for the previous note must not overwrite this one.
+      noteLoadSeqRef.current += 1;
+      lastSavedNoteRef.current = note;
+      pendingNoteRef.current = null;
+      noteDirtyRef.current = false;
+      setNoteSaveStatus("saved");
+      setActiveNote(note);
+      // Reveal the new note instead of leaving it behind the overlay.
+      if (narrowViewport) setLeftPanelOpen(false);
+    },
+    [narrowViewport, setLeftPanelOpen],
+  );
+
+  const createNote = useCallback(
+    async (folderId: string | null = null) => {
+      const saved = await createNoteRecord("Новая заметка", folderId);
+      if (saved !== null) revealNote(saved);
+    },
+    [createNoteRecord, revealNote],
+  );
+
+  /** Cached catalog view for `[[wiki-links]]` and the block link picker. */
+  const wikiTargets = useMemo<WikiTarget[]>(
+    () => [
+      ...summaries.map((entry) => ({
+        kind: "diagram" as const,
+        id: entry.id,
+        title: entry.title,
+      })),
+      ...notes.map((entry) => ({
+        kind: "note" as const,
+        id: entry.id,
+        title: entry.title,
+      })),
+    ],
+    [summaries, notes],
+  );
+
+  const openWikiLink = useCallback(
+    async (target: string, resolved: WikiTarget | null) => {
+      if (resolved !== null) {
+        if (resolved.kind === "note") {
+          await openNote(resolved.id);
+        } else {
+          await loadDiagram(resolved.id, { navigate: true });
+        }
+        return;
+      }
+      // Unresolved link: create the note it names, in the current folder.
+      const named = target.trim().replace(/\.md$/iu, "").trim();
+      // `[[.md]]` names nothing: keep it literal instead of creating a note.
+      if (named === "") return;
+      const title = named;
+      const folderId =
+        activeNoteRef.current?.folderId ?? docRef.current?.folderId ?? null;
+      const saved = await createNoteRecord(title, folderId);
+      if (saved !== null) revealNote(saved);
+    },
+    [createNoteRecord, loadDiagram, openNote, revealNote],
+  );
+
+  const openLinkedTarget = useCallback(
+    (target: NodeLinkTarget) => {
+      if (target.kind === "note") void openNote(target.id);
+      else void loadDiagram(target.id, { navigate: true });
+    },
+    [loadDiagram, openNote],
+  );
+
+  const setNodeLink = useCallback(
+    (nodeId: string, target: NodeLinkTarget | null) => {
+      mutate((current) => updateNode(current, nodeId, { linkedTarget: target }));
+    },
+    [mutate],
+  );
+
+  const createLinkedNote = useCallback(
+    async (nodeId: string, title: string) => {
+      const sourceDocId = docRef.current?.id;
+      const folderId = docRef.current?.folderId ?? null;
+      const saved = await createNoteRecord(title, folderId);
+      if (saved === null) return;
+      // The diagram may have been switched while the note was saving.
+      if (sourceDocId === undefined || docRef.current?.id !== sourceDocId) {
+        toast.success(`Создана заметка «${saved.title}»`);
+        return;
+      }
+      mutate((current) =>
+        updateNode(current, nodeId, {
+          linkedTarget: { kind: "note", id: saved.id },
+        }),
+      );
+      toast.success(`Создана заметка «${saved.title}» и привязана к блоку`);
+    },
+    [createNoteRecord, mutate],
+  );
+
+  const searchStoreHits = useCallback(
+    async (query: string): Promise<SearchHit[]> => {
+      const result = await rpc.call("search_store", { query, limit: 50 });
+      return result.hits;
+    },
+    [rpc],
+  );
+
+  const openSearchHit = useCallback(
+    async (hit: SearchHit) => {
+      setSearchOpen(false);
+      if (hit.kind === "note") {
+        await openNote(hit.id);
+        return;
+      }
+      const sameDiagram =
+        docRef.current?.id === hit.id && activeNoteRef.current === null;
+      if (!sameDiagram) {
+        // Re-loading the open document would wipe its Undo/Redo stack, so only
+        // a different diagram goes through `loadDiagram` (and may fail).
+        const ok = await loadDiagram(hit.id, { navigate: true });
+        if (!ok) return;
+      }
+      if (hit.matchKind === "diagram-notes") openRightPanel("notes");
+      if (hit.nodeId !== null) {
+        // Selecting plus a focus request centers the viewport on that block.
+        setSelectedNodeIds([hit.nodeId]);
+        setSelectedEdgeId(null);
+        focusSeqRef.current += 1;
+        setFocusNodeRequest({ nodeId: hit.nodeId, seq: focusSeqRef.current });
+      }
+    },
+    [loadDiagram, openNote, openRightPanel],
   );
 
   const updateNote = useCallback(
@@ -1528,11 +1725,80 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
     });
   }, []);
 
+  const selectNodes = useCallback((ids: string[]) => {
+    setSelectedNodeIds(ids);
+    if (ids.length > 0) setSelectedEdgeId(null);
+  }, []);
+
+  const toggleNodeSelection = useCallback((nodeId: string) => {
+    setSelectedEdgeId(null);
+    setConnectingFrom(null);
+    setSelectedNodeIds((previous) =>
+      previous.includes(nodeId)
+        ? previous.filter((id) => id !== nodeId)
+        : [...previous, nodeId],
+    );
+  }, []);
+
+  const deleteSelectionNodes = useCallback(
+    (ids: readonly string[]) => {
+      if (ids.length === 0) return;
+      mutate((current) => deleteNodes(current, ids));
+      setSelectedNodeIds([]);
+    },
+    [mutate],
+  );
+
+  const duplicateSelection = useCallback(
+    (ids: readonly string[]) => {
+      const current = docRef.current;
+      if (current === null || ids.length === 0) return;
+      const result = duplicateNodes(current, ids);
+      if (result.nodeIds.length === 0) return;
+      applyDoc(result.doc);
+      setSelectedNodeIds(result.nodeIds);
+      setSelectedEdgeId(null);
+    },
+    [applyDoc],
+  );
+
+  const copySelection = useCallback((): boolean => {
+    const current = docRef.current;
+    const wanted = new Set(selectedNodeIds);
+    if (current === null || wanted.size === 0) return false;
+    clipboardRef.current = {
+      nodes: current.nodes
+        .filter((node) => wanted.has(node.id))
+        .map((node) => ({ ...node })),
+      edges: current.edges
+        .filter((edge) => wanted.has(edge.from) && wanted.has(edge.to))
+        .map((edge) => ({ ...edge })),
+    };
+    pasteCountRef.current = 0;
+    toast.success(`Скопировано блоков: ${clipboardRef.current.nodes.length}`);
+    return true;
+  }, [selectedNodeIds]);
+
+  const pasteSelection = useCallback((): boolean => {
+    const current = docRef.current;
+    const clipboard = clipboardRef.current;
+    if (current === null || clipboard === null) return false;
+    pasteCountRef.current += 1;
+    const step = pasteCountRef.current;
+    const result = pasteClipboard(current, clipboard, {
+      dx: 36 * step,
+      dy: 36 * step,
+    });
+    if (result.nodeIds.length === 0) return false;
+    applyDoc(result.doc);
+    setSelectedNodeIds(result.nodeIds);
+    setSelectedEdgeId(null);
+    return true;
+  }, [applyDoc]);
+
   const deleteSelection = useCallback(() => {
-    if (selectedNodeId !== null) {
-      const id = selectedNodeId;
-      mutate((current) => deleteNode(current, id));
-      setSelectedNodeId(null);
+    if (selectedNodeIds.length > 0) {
+      deleteSelectionNodes(selectedNodeIds);
       return;
     }
     if (selectedEdgeId !== null) {
@@ -1540,12 +1806,14 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
       mutate((current) => deleteEdge(current, id));
       setSelectedEdgeId(null);
     }
-  }, [mutate, selectedNodeId, selectedEdgeId]);
+  }, [deleteSelectionNodes, mutate, selectedNodeIds, selectedEdgeId]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       // The note editor owns its shortcuts; never mutate the hidden diagram.
       if (activeNoteRef.current !== null) return;
+      // Any modal owns the keyboard: no canvas edits underneath it.
+      if (searchOpen || storageModalOpen || savePayload !== null) return;
       const target = event.target as HTMLElement | null;
       if (
         target !== null &&
@@ -1556,13 +1824,22 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
         return;
       }
       const modifier = event.metaKey || event.ctrlKey;
-      if (modifier && event.key.toLowerCase() === "z") {
+      // Latin keys plus physical codes, so the Russian layout works too; Alt
+      // and (except for redo) Shift are reserved for browser/OS shortcuts.
+      const plain =
+        modifier && !event.altKey && !event.shiftKey && !event.defaultPrevented;
+      const undoModifier = modifier && !event.altKey;
+      if (undoModifier && isShortcutKey(event, "KeyZ", "z")) {
         event.preventDefault();
         if (event.shiftKey) redo();
         else undo();
         return;
       }
-      if (modifier && event.key.toLowerCase() === "y") {
+      if (
+        undoModifier &&
+        !event.shiftKey &&
+        isShortcutKey(event, "KeyY", "y")
+      ) {
         event.preventDefault();
         redo();
         return;
@@ -1577,6 +1854,41 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
         setMoveMenuFor(null);
         return;
       }
+      if (plain && isShortcutKey(event, "KeyD", "d")) {
+        if (selectedNodeIds.length === 0) return;
+        event.preventDefault();
+        duplicateSelection(selectedNodeIds);
+        return;
+      }
+      if (plain && isShortcutKey(event, "KeyC", "c")) {
+        // Copying text out of the notes/UML editors must keep working.
+        if (selectedNodeIds.length === 0) return;
+        if ((window.getSelection()?.toString() ?? "") !== "") return;
+        event.preventDefault();
+        copySelection();
+        return;
+      }
+      if (plain && isShortcutKey(event, "KeyV", "v")) {
+        if (clipboardRef.current === null) return;
+        event.preventDefault();
+        pasteSelection();
+        return;
+      }
+      if (plain && isShortcutKey(event, "KeyA", "a")) {
+        const current = docRef.current;
+        if (current === null || current.nodes.length === 0) return;
+        if (
+          target !== null &&
+          typeof target.closest === "function" &&
+          target.closest("[data-flow-no-canvas-select-all]") !== null
+        ) {
+          return;
+        }
+        event.preventDefault();
+        setSelectedNodeIds(current.nodes.map((node) => node.id));
+        setSelectedEdgeId(null);
+        return;
+      }
       if (event.key === "Delete" || event.key === "Backspace") {
         event.preventDefault();
         deleteSelection();
@@ -1584,7 +1896,40 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [undo, redo, deleteSelection, clearSelection]);
+  }, [
+    undo,
+    redo,
+    deleteSelection,
+    clearSelection,
+    selectedNodeIds,
+    duplicateSelection,
+    copySelection,
+    pasteSelection,
+    searchOpen,
+    storageModalOpen,
+    savePayload,
+  ]);
+
+  // ⌘K stays global: it opens search even while a standalone .md note is open,
+  // but never underneath another modal.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const modifier = event.metaKey || event.ctrlKey;
+      if (
+        !modifier ||
+        event.altKey ||
+        event.shiftKey ||
+        !isShortcutKey(event, "KeyK", "k")
+      ) {
+        return;
+      }
+      if (storageModalOpen || savePayload !== null) return;
+      event.preventDefault();
+      setSearchOpen((open) => !open);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [storageModalOpen, savePayload]);
 
   const handleExport = useCallback(
     async (format: ExportFormat) => {
@@ -2411,6 +2756,25 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
             </div>
           </div>
 
+          <div className="px-2 pt-2">
+            <ActionTooltip label="Поиск по диаграммам, блокам и .md заметкам (⌘K)">
+              <button
+                type="button"
+                onClick={() => setSearchOpen(true)}
+                aria-label="Поиск…"
+                className="flex w-full cursor-pointer items-center gap-2 rounded-md border border-border bg-background px-2 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <Icon name="Search" className="size-3.5 shrink-0" />
+                <span className="min-w-0 flex-1 truncate text-left">
+                  Поиск…
+                </span>
+                <kbd className="shrink-0 rounded border border-border bg-muted px-1 font-mono text-[10px]">
+                  ⌘K
+                </kbd>
+              </button>
+            </ActionTooltip>
+          </div>
+
           <div
             className="min-h-0 flex-1 overflow-auto p-2"
             onDragOver={(event) => event.preventDefault()}
@@ -2646,6 +3010,20 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
                 </ActionTooltip>
               )}
             </div>
+            <ActionTooltip
+              label="Поиск по диаграммам, блокам и .md заметкам"
+              shortcut="⌘K"
+            >
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                onClick={() => setSearchOpen(true)}
+                aria-label="Поиск"
+              >
+                <Icon name="Search" className="size-4" />
+              </Button>
+            </ActionTooltip>
             <ActionTooltip label="Отменить последнее изменение холста" shortcut="⌘Z">
               <Button
                 type="button"
@@ -2893,16 +3271,16 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
           ) : (
             <DiagramCanvas
               doc={doc}
-              selectedNodeId={selectedNodeId}
+              selectedNodeIds={selectedNodeIds}
               selectedEdgeId={selectedEdgeId}
               connectingFrom={connectingFrom}
-              onSelectNode={(id) => {
-                setSelectedNodeId(id);
-                if (id !== null) setSelectedEdgeId(null);
-              }}
+              focusNodeRequest={focusNodeRequest}
+              wikiTargets={wikiTargets}
+              onSelectNodes={selectNodes}
+              onToggleNodeSelection={toggleNodeSelection}
               onSelectEdge={(id) => {
                 setSelectedEdgeId(id);
-                if (id !== null) setSelectedNodeId(null);
+                if (id !== null) setSelectedNodeIds([]);
               }}
               onAddChild={(nodeId) =>
                 mutate(
@@ -2914,19 +3292,26 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
                 if (current === null) return;
                 const result = addFreeNode(current);
                 applyDoc(result.doc);
-                setSelectedNodeId(result.nodeId);
+                setSelectedNodeIds([result.nodeId]);
                 setSelectedEdgeId(null);
               }}
-              onMoveNode={(nodeId, x, y, snap) =>
-                mutate((current) => moveNode(current, nodeId, x, y, snap))
+              onMoveNodes={(moves, snap) =>
+                mutate((current) => moveNodes(current, moves, snap))
               }
               onUpdateNode={(nodeId, patch) =>
                 mutate((current) => updateNode(current, nodeId, patch))
               }
+              onUpdateNodes={(ids, patch) =>
+                mutate((current) => updateNodes(current, ids, patch))
+              }
               onDeleteNode={(nodeId) => {
                 mutate((current) => deleteNode(current, nodeId));
-                setSelectedNodeId(null);
+                setSelectedNodeIds((previous) =>
+                  previous.filter((id) => id !== nodeId),
+                );
               }}
+              onDeleteNodes={deleteSelectionNodes}
+              onDuplicateNodes={duplicateSelection}
               onUpdateEdge={(edgeId, label) =>
                 mutate((current) => updateEdge(current, edgeId, { label }))
               }
@@ -2942,8 +3327,14 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
                 setConnectingFrom((previous) =>
                   previous === nodeId ? null : nodeId,
                 );
-                setSelectedNodeId(nodeId);
+                setSelectedNodeIds([nodeId]);
+                setSelectedEdgeId(null);
               }}
+              onOpenLinkedTarget={openLinkedTarget}
+              onSetNodeLink={setNodeLink}
+              onCreateLinkedNote={(nodeId, title) =>
+                void createLinkedNote(nodeId, title)
+              }
             />
           )}
         </div>
@@ -2960,8 +3351,13 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
           <StandaloneNoteEditor
             note={activeNote}
             saveStatus={noteSaveStatus}
+            wikiTargets={wikiTargets}
+            onOpenWikiLink={(target, resolved) =>
+              void openWikiLink(target, resolved)
+            }
             leftPanelOpen={leftPanelOpen}
             onToggleLeftPanel={() => setLeftPanelOpen(!leftPanelOpen)}
+            onOpenSearch={() => setSearchOpen(true)}
             onChange={updateNote}
             onCopy={() => void copyNote()}
             onSaveAs={() => void saveNoteAsFile()}
@@ -2991,6 +3387,10 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
             <NotesDrawer
               doc={doc}
               panel={rightPanel}
+              wikiTargets={wikiTargets}
+              onOpenWikiLink={(target, resolved) =>
+                void openWikiLink(target, resolved)
+              }
               notesMode={notesMode}
               onNotesModeChange={setNotesMode}
               onChangeNotes={updateNotes}
@@ -3015,6 +3415,15 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
           if (file !== undefined) void onImportFile(file);
         }}
       />
+
+      {searchOpen ? (
+        <SearchModal
+          onClose={() => setSearchOpen(false)}
+          onSearch={searchStoreHits}
+          onOpen={(hit) => void openSearchHit(hit)}
+          folders={folders}
+        />
+      ) : null}
 
       <DiskSaveModal
         payload={savePayload}

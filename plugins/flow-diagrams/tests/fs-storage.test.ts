@@ -11,16 +11,23 @@ import {
 import { createDefaultDiagram } from "../src/graph.ts";
 import type { NoteDocument } from "../src/types.ts";
 
+let parent = "";
 let root = "";
 let store: ReturnType<typeof createFsStore>;
 
 beforeEach(async () => {
-  root = await mkdtemp(path.join(tmpdir(), "flow-fs-"));
+  // `root` lives inside its OWN parent temp dir, so a test that inspects
+  // `path.dirname(root)` never sees temp dirs created by parallel test files.
+  parent = await mkdtemp(path.join(tmpdir(), "flow-fs-"));
+  root = path.join(parent, "root");
+  await mkdir(root);
   store = createFsStore(root);
 });
 
 afterEach(async () => {
-  await rm(root, { recursive: true, force: true });
+  await rm(parent, { recursive: true, force: true });
+  parent = "";
+  root = "";
 });
 
 function note(

@@ -33,6 +33,14 @@ export interface DiagramStore {
     id: string,
     folderId: string | null,
   ): Promise<DiagramDocument | null>;
+  /**
+   * Optional read-only batch snapshot used by full-store search. A disk store
+   * implements it as ONE scan so search never runs N+1 reconciles.
+   */
+  readAllForSearch?(): Promise<{
+    diagrams: DiagramDocument[];
+    notes: NoteDocument[];
+  }>;
   listNotes(): Promise<NoteSummary[]>;
   getNote(id: string): Promise<NoteDocument | null>;
   saveNote(note: NoteDocument): Promise<NoteDocument>;

@@ -6,7 +6,9 @@ import {
   parseInlineTokens,
   parseMarkdownBlocks,
   prefixMarkdownLines,
+  resolveWikiTarget,
   toggleMarkdownCheckbox,
+  type WikiTarget,
 } from "../src/markdown.ts";
 import { MarkdownView } from "../src/ui/MarkdownView.tsx";
 
@@ -199,3 +201,131 @@ describe("MarkdownView", () => {
     expect(onToggle).toHaveBeenCalledWith(0);
   });
 });
+
+describe("wiki-links", () => {
+  const targets: WikiTarget[] = [
+    { kind: "diagram", id: "diag_1", title: "Спека" },
+    { kind: "note", id: "note_1", title: "Спека" },
+    { kind: "note", id: "note_2", title: "Идеи" },
+  ];
+
+  it("parses [[Target]] and [[Target|Alias]]", () => {
+    expect(parseInlineTokens("См. [[Идеи]]")).toEqual([
+      { type: "text", text: "См. " },
+      { type: "wikilink", target: "Идеи", label: "Идеи" },
+    ]);
+    expect(parseInlineTokens("[[Идеи|список идей]]")).toEqual([
+      { type: "wikilink", target: "Идеи", label: "список идей" },
+    ]);
+    expect(parseInlineTokens("[[ Спека.md ]]")).toEqual([
+      { type: "wikilink", target: "Спека.md", label: "Спека.md" },
+    ]);
+  });
+
+  it("keeps an empty [[  ]] as literal text", () => {
+    expect(parseInlineTokens("[[  ]]")).toEqual([
+      { type: "text", text: "[[  ]]" },
+    ]);
+  });
+
+  it("does not treat a wiki-link as a Markdown link", () => {
+    const tokens = parseInlineTokens("[[Идеи]] и [сайт](https://example.com)");
+    expect(tokens[0]).toMatchObject({ type: "wikilink", target: "Идеи" });
+    expect(tokens.at(-1)).toMatchObject({
+      type: "link",
+      href: "https://example.com",
+    });
+  });
+
+  it("scans 100k opening brackets in linear time (no ReDoS)", () => {
+    const start = performance.now();
+    parseInlineTokens("[[".repeat(50_000));
+    parseInlineTokens("[[a|".repeat(25_000));
+    const elapsed = performance.now() - start;
+    expect(elapsed).toBeLessThan(50);
+  });
+
+  it("resolves case-insensitively, ignoring whitespace and .md", () => {
+    expect(resolveWikiTarget(" идеи ", targets)).toMatchObject({
+      id: "note_2",
+    });
+    expect(resolveWikiTarget("спека", targets)).toMatchObject({
+      kind: "note",
+      id: "note_1",
+    });
+    expect(resolveWikiTarget("Спека.md", targets)).toMatchObject({
+      id: "note_1",
+    });
+    expect(resolveWikiTarget("Неизвестно", targets)).toBeNull();
+    expect(resolveWikiTarget("   ", targets)).toBeNull();
+  });
+
+  it("renders clickable resolved and unresolved links", () => {
+    const onOpen = vi.fn();
+    const { unmount } = render(
+      <MarkdownView
+        source="См. [[Идеи]] и [[Новая схема.md]]"
+        wikiTargets={targets}
+        onOpenWikiLink={onOpen}
+      />,
+    );
+
+    fireEvent.click(screen.getByLabelText("Открыть «Идеи»"));
+    expect(onOpen).toHaveBeenLastCalledWith("Идеи", {
+      kind: "note",
+      id: "note_2",
+      title: "Идеи",
+    });
+
+    fireEvent.click(
+      screen.getByLabelText("Создать заметку «Новая схема».md и открыть"),
+    );
+    expect(onOpen).toHaveBeenLastCalledWith("Новая схема.md", null);
+    unmount();
+  });
+
+  it("renders alias labels and plain text without a handler", () => {
+    const onOpen = vi.fn();
+    const first = render(
+      <MarkdownView
+        source="[[Идеи|нажми меня]]"
+        wikiTargets={targets}
+        onOpenWikiLink={onOpen}
+      />,
+    );
+    expect(screen.getByText("нажми меня")).toBeTruthy();
+    first.unmount();
+
+    const plain = render(<MarkdownView source="[[Идеи]]" />);
+    expect(plain.container.querySelector("button")).toBeNull();
+    expect(plain.container.textContent).toContain("Идеи");
+  });
+});
+
+describe("review regressions: wiki-link resolution", () => {
+  it("prefers an exact-case title before a case-insensitive one", () => {
+    const targets: WikiTarget[] = [
+      { kind: "note", id: "note_lower", title: "спека" },
+      { kind: "note", id: "note_exact", title: "Спека" },
+    ];
+    expect(resolveWikiTarget("Спека", targets)?.id).toBe("note_exact");
+    expect(resolveWikiTarget("СПЕКА", targets)?.id).toBe("note_lower");
+  });
+
+  it("keeps [[.md]] literal instead of offering an empty note name", () => {
+    const onOpen = vi.fn();
+    const { container } = render(
+      <MarkdownView
+        source="См. [[.md]]"
+        wikiTargets={targetsFixture()}
+        onOpenWikiLink={onOpen}
+      />,
+    );
+    expect(container.querySelector("button")).toBeNull();
+    expect(container.textContent).toContain(".md");
+  });
+});
+
+function targetsFixture(): WikiTarget[] {
+  return [{ kind: "note", id: "note_1", title: "Идеи" }];
+}
