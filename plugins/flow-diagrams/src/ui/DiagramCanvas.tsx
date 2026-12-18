@@ -8,15 +8,21 @@ import { Icon, type IconName } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 import {
   GRID_SIZE,
+  MAX_FRAME_SIZE,
+  MIN_FRAME_HEIGHT,
+  MIN_FRAME_WIDTH,
   documentBounds,
+  isNodeInsideFrame,
   type NodeMove,
   type NodePatch,
 } from "../graph.ts";
 import type { WikiTarget } from "../markdown.ts";
+import { Minimap } from "./Minimap.tsx";
 import { ActionTooltip } from "./Tooltip.tsx";
 import { computeEdgePath } from "../svg-export.ts";
 import type {
   DiagramDocument,
+  DiagramFrame,
   DiagramNode,
   NodeColor,
   NodeKind,
@@ -27,6 +33,50 @@ const MIN_SCALE = 0.2;
 const MAX_SCALE = 2.5;
 const LINK_PICKER_WIDTH = 288;
 const LINK_PICKER_HEIGHT = 320;
+/** Minimap visibility preference; the value survives reloads. */
+export const MINIMAP_STORAGE_KEY = "bb:flow-diagrams:minimap";
+/** Frame tint per color; dashed by default, solid when selected. */
+const FRAME_TINT: Record<NodeColor, string> = {
+  default: "bg-muted/20 border-muted-foreground/40",
+  blue: "bg-blue-500/5 border-blue-400/60",
+  green: "bg-emerald-500/5 border-emerald-400/60",
+  amber: "bg-amber-500/5 border-amber-400/60",
+  red: "bg-red-500/5 border-red-400/60",
+  purple: "bg-violet-500/5 border-violet-400/60",
+};
+const FRAME_HEADER_HEIGHT = 36;
+/** Measured maximum size of the floating frame toolbar (colors + delete). */
+const FRAME_TOOLBAR_WIDTH = 288;
+const FRAME_TOOLBAR_HEIGHT = 40;
+/** Distance between the frame's top edge and its floating toolbar. */
+const FRAME_TOOLBAR_OFFSET = 46;
+const OVERLAY_PAD = 8;
+
+/**
+ * Keeps a screen-space overlay fully inside the canvas. A zero-size container
+ * (first paint, jsdom) is not clamped, so nothing jumps before it is measured.
+ */
+export function clampOverlayPosition(
+  point: { left: number; top: number },
+  container: { width: number; height: number },
+  size: { width: number; height: number },
+  pad: number = OVERLAY_PAD,
+): { left: number; top: number } {
+  const left = Number.isFinite(point.left) ? point.left : pad;
+  const top = Number.isFinite(point.top) ? point.top : pad;
+  const width = Number.isFinite(container.width) ? container.width : 0;
+  const height = Number.isFinite(container.height) ? container.height : 0;
+  return {
+    left:
+      width > 0 && Number.isFinite(size.width)
+        ? Math.min(Math.max(pad, left), Math.max(pad, width - size.width - pad))
+        : Math.max(pad, left),
+    top:
+      height > 0 && Number.isFinite(size.height)
+        ? Math.min(Math.max(pad, top), Math.max(pad, height - size.height - pad))
+        : Math.max(pad, top),
+  };
+}
 
 const NODE_FILL: Record<NodeColor, string> = {
   default: "fill-card stroke-border",
@@ -116,6 +166,7 @@ export interface DiagramCanvasProps {
   doc: DiagramDocument;
   selectedNodeIds: readonly string[];
   selectedEdgeId: string | null;
+  selectedFrameId: string | null;
   connectingFrom: string | null;
   focusNodeRequest: { nodeId: string; seq: number } | null;
   wikiTargets: ReadonlyArray<WikiTarget>;
@@ -140,10 +191,42 @@ export interface DiagramCanvasProps {
   onOpenLinkedTarget: (target: NodeLinkTarget) => void;
   onSetNodeLink: (nodeId: string, target: NodeLinkTarget | null) => void;
   onCreateLinkedNote: (nodeId: string, title: string) => void;
+  onSelectFrame: (frameId: string | null) => void;
+  /** `wrap` = wrap the current multi-selection, otherwise add a default frame. */
+  onAddFrame: (wrap: boolean) => void;
+  onMoveFrame: (
+    frameId: string,
+    dx: number,
+    dy: number,
+    snap: boolean,
+  ) => void;
+  onResizeFrame: (
+    frameId: string,
+    width: number,
+    height: number,
+    snap: boolean,
+  ) => void;
+  onUpdateFrame: (
+    frameId: string,
+    patch: { title?: string; color?: NodeColor },
+  ) => void;
+  onDeleteFrame: (frameId: string) => void;
 }
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
+}
+
+/** Stored minimap preference; `null` means "follow the viewport width". */
+function readMinimapPreference(): boolean | null {
+  try {
+    const raw = window.localStorage.getItem(MINIMAP_STORAGE_KEY);
+    if (raw === "on") return true;
+    if (raw === "off") return false;
+  } catch {
+    // Blocked storage: fall back to the desktop/narrow default.
+  }
+  return null;
 }
 
 function nodeStyle(node: DiagramNode, dx = 0, dy = 0): CSSProperties {
@@ -210,6 +293,7 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
     doc,
     selectedNodeIds,
     selectedEdgeId,
+    selectedFrameId,
     connectingFrom,
     focusNodeRequest,
     wikiTargets,
@@ -231,6 +315,12 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
     onOpenLinkedTarget,
     onSetNodeLink,
     onCreateLinkedNote,
+    onSelectFrame,
+    onAddFrame,
+    onMoveFrame,
+    onResizeFrame,
+    onUpdateFrame,
+    onDeleteFrame,
   } = props;
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -287,6 +377,49 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
   } | null>(null);
   const [linkFilter, setLinkFilter] = useState("");
 
+  // Frames: a drag/resize is previewed locally and committed once on release.
+  const [editingFrameId, setEditingFrameId] = useState<string | null>(null);
+  const [frameDraft, setFrameDraft] = useState("");
+  const [frameDrag, setFrameDrag] = useState<{
+    id: string;
+    dx: number;
+    dy: number;
+  } | null>(null);
+  const [frameResize, setFrameResize] = useState<{
+    id: string;
+    width: number;
+    height: number;
+  } | null>(null);
+  // `onBlur` runs after Escape unmounts the input; remember the cancellation.
+  const frameEscapeRef = useRef(false);
+  const frameGestureRef = useRef<{
+    mode: "move" | "resize";
+    id: string;
+    startClientX: number;
+    startClientY: number;
+    startWidth: number;
+    startHeight: number;
+    dx: number;
+    dy: number;
+    width: number;
+    height: number;
+    snap: boolean;
+  } | null>(null);
+
+  // Minimap: the desktop choice is persisted, the narrow-screen one is a
+  // transient overlay state (same split as the left/right panels in the app).
+  const [desktopMinimapOpen, setDesktopMinimapOpen] = useState<boolean>(() =>
+    readMinimapPreference() ?? true,
+  );
+  const [narrowMinimapOpen, setNarrowMinimapOpen] = useState(false);
+  const [narrowScreen, setNarrowScreen] = useState<boolean>(() =>
+    typeof window === "undefined" ? false : window.innerWidth < 768,
+  );
+  const [containerSize, setContainerSize] = useState({
+    width: 0,
+    height: 0,
+  });
+
   const selection = selectedNodeIds;
   const isSelected = useCallback(
     (nodeId: string) => selection.includes(nodeId),
@@ -294,6 +427,36 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
   );
   const singleSelectedNodeId =
     selection.length === 1 ? (selection[0] as string) : null;
+
+  // Live canvas size for the minimap viewport rectangle. `ResizeObserver`
+  // is absent in jsdom, so a window resize listener is the fallback.
+  useEffect(() => {
+    const element = containerRef.current;
+    if (element === null) return;
+    const update = () => {
+      const rect = element.getBoundingClientRect();
+      setContainerSize({ width: rect.width, height: rect.height });
+    };
+    update();
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", update);
+      return () => window.removeEventListener("resize", update);
+    }
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const onResize = () => setNarrowScreen(window.innerWidth < 768);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  // Shrinking the window drops the narrow overlay; the desktop state stays.
+  useEffect(() => {
+    if (narrowScreen) setNarrowMinimapOpen(false);
+  }, [narrowScreen]);
 
   const fitToView = useCallback(() => {
     const element = containerRef.current;
@@ -326,6 +489,13 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
 
   useEffect(() => {
     fitRef.current();
+    // A different document never inherits the previous frame edit/gesture.
+    setEditingFrameId(null);
+    setFrameDraft("");
+    setFrameDrag(null);
+    setFrameResize(null);
+    frameGestureRef.current = null;
+    frameEscapeRef.current = false;
   }, [doc.id]);
 
   // Searching for a block centers the viewport on it. Only a new request (new
@@ -428,6 +598,198 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
       x: (clientX - rect.left - viewport.tx) / viewport.scale,
       y: (clientY - rect.top - viewport.ty) / viewport.scale,
     };
+  };
+
+  /** Centers the camera on a world point (used by the minimap). */
+  const panToWorld = (x: number, y: number) => {
+    // A NaN/Infinity point would poison the whole viewport transform.
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    const element = containerRef.current;
+    if (element === null) return;
+    const rect = element.getBoundingClientRect();
+    const width = Number.isFinite(rect.width) ? rect.width : 0;
+    const height = Number.isFinite(rect.height) ? rect.height : 0;
+    setViewport((current) => {
+      const scale =
+        Number.isFinite(current.scale) && current.scale > 0
+          ? current.scale
+          : 1;
+      return {
+        scale,
+        tx: width / 2 - x * scale,
+        ty: height / 2 - y * scale,
+      };
+    });
+  };
+
+  const minimapOpen = narrowScreen ? narrowMinimapOpen : desktopMinimapOpen;
+  const toggleMinimap = () => {
+    // A phone never overwrites the desktop preference.
+    if (narrowScreen) {
+      setNarrowMinimapOpen((open) => !open);
+      return;
+    }
+    const next = !desktopMinimapOpen;
+    setDesktopMinimapOpen(next);
+    try {
+      window.localStorage.setItem(MINIMAP_STORAGE_KEY, next ? "on" : "off");
+    } catch {
+      // Private mode / blocked storage: the preference is simply not kept.
+    }
+  };
+
+  const startEditingFrame = (frame: DiagramFrame) => {
+    onSelectFrame(frame.id);
+    frameEscapeRef.current = false;
+    setFrameDraft(frame.title);
+    setEditingFrameId(frame.id);
+  };
+
+  const commitFrameTitle = () => {
+    if (editingFrameId === null) return;
+    const id = editingFrameId;
+    setEditingFrameId(null);
+    onUpdateFrame(id, { title: frameDraft.slice(0, 200) });
+  };
+
+  /** Live frame geometry: drag/resize previews are applied on top of the doc. */
+  const frameViews = doc.frames.map((frame) => {
+    const move = frameDrag?.id === frame.id ? frameDrag : null;
+    const size = frameResize?.id === frame.id ? frameResize : null;
+    return {
+      frame,
+      x: frame.x + (move?.dx ?? 0),
+      y: frame.y + (move?.dy ?? 0),
+      width: size?.width ?? frame.width,
+      height: size?.height ?? frame.height,
+    };
+  });
+  const selectedFrameView =
+    frameViews.find((entry) => entry.frame.id === selectedFrameId) ?? null;
+  // The floating toolbar follows the frame but never leaves the canvas.
+  const frameToolbarPosition = clampOverlayPosition(
+    {
+      left:
+        (selectedFrameView?.x ?? 0) * viewport.scale + viewport.tx,
+      top:
+        (selectedFrameView?.y ?? 0) * viewport.scale +
+        viewport.ty -
+        FRAME_TOOLBAR_OFFSET,
+    },
+    containerSize,
+    { width: FRAME_TOOLBAR_WIDTH, height: FRAME_TOOLBAR_HEIGHT },
+  );
+
+  const framePointerDown = (
+    event: ReactPointerEvent<HTMLDivElement>,
+    frame: DiagramFrame,
+  ) => {
+    event.stopPropagation();
+    if (event.button !== 0) return;
+    onSelectFrame(frame.id);
+    event.currentTarget.setPointerCapture(event.pointerId);
+    frameGestureRef.current = {
+      mode: "move",
+      id: frame.id,
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      startWidth: frame.width,
+      startHeight: frame.height,
+      dx: 0,
+      dy: 0,
+      width: frame.width,
+      height: frame.height,
+      snap: !event.altKey,
+    };
+    setFrameDrag({ id: frame.id, dx: 0, dy: 0 });
+  };
+
+  const frameResizePointerDown = (
+    event: ReactPointerEvent<HTMLDivElement>,
+    frame: DiagramFrame,
+  ) => {
+    event.stopPropagation();
+    if (event.button !== 0) return;
+    onSelectFrame(frame.id);
+    event.currentTarget.setPointerCapture(event.pointerId);
+    frameGestureRef.current = {
+      mode: "resize",
+      id: frame.id,
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      startWidth: frame.width,
+      startHeight: frame.height,
+      dx: 0,
+      dy: 0,
+      width: frame.width,
+      height: frame.height,
+      snap: !event.altKey,
+    };
+    setFrameResize({
+      id: frame.id,
+      width: frame.width,
+      height: frame.height,
+    });
+  };
+
+  const framePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const gesture = frameGestureRef.current;
+    if (gesture === null) return;
+    const scale = viewport.scale > 0 ? viewport.scale : 1;
+    gesture.snap = !event.altKey;
+    const snapValue = (value: number): number =>
+      gesture.snap ? Math.round(value / GRID_SIZE) * GRID_SIZE : value;
+
+    if (gesture.mode === "move") {
+      const dx = snapValue((event.clientX - gesture.startClientX) / scale);
+      const dy = snapValue((event.clientY - gesture.startClientY) / scale);
+      gesture.dx = dx;
+      gesture.dy = dy;
+      setFrameDrag({ id: gesture.id, dx, dy });
+      return;
+    }
+    const width = clamp(
+      snapValue(gesture.startWidth + (event.clientX - gesture.startClientX) / scale),
+      MIN_FRAME_WIDTH,
+      MAX_FRAME_SIZE,
+    );
+    const height = clamp(
+      snapValue(
+        gesture.startHeight + (event.clientY - gesture.startClientY) / scale,
+      ),
+      MIN_FRAME_HEIGHT,
+      MAX_FRAME_SIZE,
+    );
+    gesture.width = width;
+    gesture.height = height;
+    setFrameResize({ id: gesture.id, width, height });
+  };
+
+  const finishFramePointer = (
+    event: ReactPointerEvent<HTMLDivElement>,
+    commit: boolean,
+  ) => {
+    const gesture = frameGestureRef.current;
+    frameGestureRef.current = null;
+    if (gesture === null) return;
+    event.stopPropagation();
+    try {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    } catch {
+      // The pointer was already released (e.g. a cancelled touch).
+    }
+    setFrameDrag(null);
+    setFrameResize(null);
+    // A cancelled gesture must leave the document byte-for-byte untouched.
+    if (!commit) return;
+    if (gesture.mode === "move") {
+      if (gesture.dx !== 0 || gesture.dy !== 0) {
+        // The preview is already snapped, so the commit applies it verbatim.
+        onMoveFrame(gesture.id, gesture.dx, gesture.dy, false);
+      }
+      return;
+    }
+    onResizeFrame(gesture.id, gesture.width, gesture.height, false);
   };
 
   const onBackgroundPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -654,17 +1016,34 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
   };
 
   const dragIds = dragOffset?.ids ?? [];
+  // A frame header drag previews its blocks too, so the group moves as one.
+  const frameDragFrame =
+    frameDrag === null
+      ? null
+      : (doc.frames.find((frame) => frame.id === frameDrag.id) ?? null);
+  const frameDragNodeIds = new Set(
+    frameDragFrame === null
+      ? []
+      : doc.nodes
+          .filter((node) => isNodeInsideFrame(node, frameDragFrame))
+          .map((node) => node.id),
+  );
   const positioned = new Map(
-    doc.nodes.map((node) => [
-      node.id,
-      dragOffset !== null && dragIds.includes(node.id)
-        ? {
-            ...node,
-            x: node.x + dragOffset.dx,
-            y: node.y + dragOffset.dy,
-          }
-        : node,
-    ]),
+    doc.nodes.map((node) => {
+      const own =
+        dragOffset !== null && dragIds.includes(node.id) ? dragOffset : null;
+      const fromFrame =
+        frameDrag !== null && frameDragNodeIds.has(node.id) ? frameDrag : null;
+      if (own === null && fromFrame === null) return [node.id, node] as const;
+      return [
+        node.id,
+        {
+          ...node,
+          x: node.x + (own?.dx ?? 0) + (fromFrame?.dx ?? 0),
+          y: node.y + (own?.dy ?? 0) + (fromFrame?.dy ?? 0),
+        },
+      ] as const;
+    }),
   );
   const positionedList = doc.nodes.map(
     (node) => positioned.get(node.id) as DiagramNode,
@@ -675,7 +1054,8 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
   const svgTop = bounds.minY - margin;
   const svgWidth = Math.max(1, bounds.width + margin * 2);
   const svgHeight = Math.max(1, bounds.height + margin * 2);
-  const ready = doc.nodes.length > 0;
+  // A frame-only diagram is content too: the empty-canvas hint must go away.
+  const ready = doc.nodes.length > 0 || doc.frames.length > 0;
 
   const openLinkPicker = (nodeId: string, element: HTMLElement) => {
     const rect = element.getBoundingClientRect();
@@ -696,7 +1076,8 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
     selection.length >= 2 ? doc.nodes.filter((node) => isSelected(node.id)) : [];
   const multiBounds =
     multiSelected.length > 0
-      ? documentBounds({ ...doc, nodes: multiSelected })
+      ? // Frames are irrelevant here: the toolbar follows the blocks only.
+        documentBounds({ ...doc, nodes: multiSelected, frames: [] })
       : null;
 
   const linkCandidates = wikiTargets
@@ -735,12 +1116,131 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
         ) : null}
 
         <div
+          data-flow-world=""
           className="absolute left-0 top-0"
           style={{
             transformOrigin: "0 0",
             transform: `translate(${viewport.tx}px, ${viewport.ty}px) scale(${viewport.scale})`,
           }}
         >
+          {frameViews.map(({ frame, x, y, width, height }) => {
+            const selected = frame.id === selectedFrameId;
+            const isEditing = frame.id === editingFrameId;
+            return (
+              <div
+                key={frame.id}
+                data-flow-frame={frame.id}
+                className={cn(
+                  "pointer-events-none absolute rounded-[14px] border border-dashed",
+                  FRAME_TINT[frame.color],
+                  selected && "border-solid border-primary",
+                )}
+                style={{
+                  left: x,
+                  top: y,
+                  width,
+                  height,
+                  // Below the SVG edges (z-index 2) and the blocks (10/20).
+                  zIndex: 1,
+                }}
+              >
+                <div
+                  data-flow-frame-header={frame.id}
+                  // While renaming, the header is a plain container: an input
+                  // must never live inside a `button`-role element.
+                  role={isEditing ? undefined : "button"}
+                  tabIndex={isEditing ? -1 : 0}
+                  aria-label={`Рамка: ${frame.title.trim() === "" ? "без названия" : frame.title}`}
+                  aria-pressed={isEditing ? undefined : selected}
+                  className={cn(
+                    "pointer-events-auto absolute inset-x-0 top-0 flex touch-none items-center gap-1.5 rounded-t-[13px] px-2.5",
+                    isEditing ? "cursor-text" : "cursor-grab",
+                    selected && "bg-primary/5",
+                  )}
+                  style={{ height: FRAME_HEADER_HEIGHT }}
+                  onPointerDown={(event) => framePointerDown(event, frame)}
+                  onPointerMove={framePointerMove}
+                  onPointerUp={(event) => finishFramePointer(event, true)}
+                  onPointerCancel={(event) => finishFramePointer(event, false)}
+                  onDoubleClick={(event) => {
+                    event.stopPropagation();
+                    if (!isEditing) startEditingFrame(frame);
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !isEditing) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      startEditingFrame(frame);
+                    }
+                  }}
+                >
+                  <Icon
+                    name="Frame"
+                    className="size-3.5 shrink-0 text-muted-foreground"
+                  />
+                  {isEditing ? (
+                    <input
+                      autoFocus
+                      maxLength={200}
+                      value={frameDraft}
+                      onChange={(event) => setFrameDraft(event.target.value)}
+                      onBlur={() => {
+                        // Escape already cancelled this edit: blur must not
+                        // resurrect the abandoned title.
+                        if (frameEscapeRef.current) {
+                          frameEscapeRef.current = false;
+                          return;
+                        }
+                        commitFrameTitle();
+                      }}
+                      onPointerDown={(event) => event.stopPropagation()}
+                      onClick={(event) => event.stopPropagation()}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          frameEscapeRef.current = false;
+                          commitFrameTitle();
+                        }
+                        if (event.key === "Escape") {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          frameEscapeRef.current = true;
+                          setEditingFrameId(null);
+                        }
+                      }}
+                      aria-label="Название рамки"
+                      className="min-w-0 flex-1 rounded border border-primary bg-card px-1 py-0.5 text-xs text-foreground outline-none"
+                    />
+                  ) : (
+                    <span
+                      className="min-w-0 flex-1 truncate text-xs font-medium text-foreground"
+                      onDoubleClick={(event) => {
+                        event.stopPropagation();
+                        startEditingFrame(frame);
+                      }}
+                    >
+                      {frame.title.trim() === "" ? "Рамка" : frame.title}
+                    </span>
+                  )}
+                </div>
+                <ActionTooltip label="Изменить размер рамки">
+                  <div
+                    data-flow-frame-resize={frame.id}
+                    role="button"
+                    tabIndex={-1}
+                    aria-label={`Изменить размер рамки «${frame.title.trim() === "" ? "без названия" : frame.title}»`}
+                    className="pointer-events-auto absolute -bottom-1 -right-1 size-3.5 cursor-nwse-resize touch-none rounded-sm border border-primary bg-card"
+                    style={{ zIndex: 2 }}
+                    onPointerDown={(event) => frameResizePointerDown(event, frame)}
+                    onPointerMove={framePointerMove}
+                    onPointerUp={(event) => finishFramePointer(event, true)}
+                    onPointerCancel={(event) => finishFramePointer(event, false)}
+                  />
+                </ActionTooltip>
+              </div>
+            );
+          })}
           {ready ? (
             <svg
               className="pointer-events-none absolute overflow-visible"
@@ -749,6 +1249,7 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
                 top: svgTop,
                 width: svgWidth,
                 height: svgHeight,
+                zIndex: 2,
               }}
               viewBox={`${svgLeft} ${svgTop} ${svgWidth} ${svgHeight}`}
               aria-hidden="true"
@@ -1260,6 +1761,19 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
                 </ActionTooltip>
               ))}
               <span className="mx-0.5 h-5 w-px bg-border" />
+              <ActionTooltip label="Объединить выбранные блоки в рамку-группу">
+                <button
+                  type="button"
+                  aria-label="Объединить выбранные блоки в рамку"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onAddFrame(true);
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  <Icon name="Frame" className="size-3.5" />В рамку
+                </button>
+              </ActionTooltip>
               <ActionTooltip label="Дублировать выбранные блоки вместе со связями">
                 <button
                   type="button"
@@ -1281,6 +1795,65 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
                   onClick={(event) => {
                     event.stopPropagation();
                     onDeleteNodes(selection);
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-[11px] text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                >
+                  <Icon name="Trash2" className="size-3.5" />
+                  Удалить
+                </button>
+              </ActionTooltip>
+            </div>
+          </div>
+        ) : null}
+
+        {selectedFrameView !== null &&
+        frameDrag === null &&
+        frameResize === null &&
+        editingFrameId === null ? (
+          <div
+            className="pointer-events-none absolute inset-x-0 z-40 flex"
+            style={{
+              top: frameToolbarPosition.top,
+              paddingLeft: frameToolbarPosition.left,
+            }}
+          >
+            <div
+              data-flow-frame-toolbar=""
+              className="pointer-events-auto flex w-max items-center gap-1 rounded-lg border border-border bg-card p-1 shadow-md"
+              onPointerDown={(event) => event.stopPropagation()}
+              onDoubleClick={(event) => event.stopPropagation()}
+            >
+              <span className="px-1 text-[11px] text-muted-foreground">
+                Рамка
+              </span>
+              <span className="mx-0.5 h-5 w-px bg-border" />
+              {COLORS.map((color) => (
+                <ActionTooltip
+                  key={color}
+                  label={`Цвет рамки: ${COLOR_LABELS[color]}`}
+                >
+                  <button
+                    type="button"
+                    aria-label={`Цвет рамки: ${COLOR_LABELS[color]}`}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onUpdateFrame(selectedFrameView.frame.id, { color });
+                    }}
+                    className={cn(
+                      "size-4 cursor-pointer rounded-full border",
+                      COLOR_DOTS[color],
+                    )}
+                  />
+                </ActionTooltip>
+              ))}
+              <span className="mx-0.5 h-5 w-px bg-border" />
+              <ActionTooltip label="Удалить рамку (блоки внутри останутся на месте)">
+                <button
+                  type="button"
+                  aria-label="Удалить рамку"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onDeleteFrame(selectedFrameView.frame.id);
                   }}
                   className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-[11px] text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                 >
@@ -1337,6 +1910,16 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
               <Icon name="SquarePlus" className="size-4" />
             </button>
           </ActionTooltip>
+          <ActionTooltip label="Добавить рамку-группу (если выбраны блоки — обернёт их)">
+            <button
+              type="button"
+              onClick={() => onAddFrame(selection.length > 0)}
+              aria-label="Добавить рамку"
+              className="grid size-7 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              <Icon name="Frame" className="size-4" />
+            </button>
+          </ActionTooltip>
           <span className="mx-0.5 h-5 w-px bg-border" />
           <ActionTooltip label="Режим перемещения холста (панорама)">
             <button
@@ -1366,6 +1949,27 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
               <Icon name="MousePointer2" className="size-4" />
             </button>
           </ActionTooltip>
+          <span className="mx-0.5 h-5 w-px bg-border" />
+          <ActionTooltip
+            label={
+              minimapOpen
+                ? "Скрыть мини-карту холста"
+                : "Показать мини-карту холста"
+            }
+          >
+            <button
+              type="button"
+              onClick={toggleMinimap}
+              aria-pressed={minimapOpen}
+              aria-label="Мини-карта"
+              className={cn(
+                "grid size-7 cursor-pointer place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground",
+                minimapOpen && "bg-muted text-foreground",
+              )}
+            >
+              <Icon name="Map" className="size-4" />
+            </button>
+          </ActionTooltip>
         </div>
 
         {connectingFrom !== null ? (
@@ -1374,9 +1978,24 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
           </div>
         ) : null}
 
-        <div className="pointer-events-none absolute bottom-3 right-3 z-30 hidden text-[11px] text-muted-foreground sm:block">
-          Двойной клик — текст · Shift+клик — мультивыбор · Del — удалить · Alt — без сетки
-        </div>
+        {minimapOpen ? (
+          <div
+            className="absolute bottom-3 right-3 z-30"
+            onPointerDown={(event) => event.stopPropagation()}
+          >
+            <Minimap
+              doc={doc}
+              selectedNodeIds={selection}
+              viewport={viewport}
+              containerSize={containerSize}
+              onPanToWorld={panToWorld}
+            />
+          </div>
+        ) : (
+          <div className="pointer-events-none absolute bottom-3 right-3 z-30 hidden text-[11px] text-muted-foreground sm:block">
+            Двойной клик — текст · Shift+клик — мультивыбор · Del — удалить · Alt — без сетки
+          </div>
+        )}
       </div>
 
       {linkPicker !== null && linkPickerNode !== undefined

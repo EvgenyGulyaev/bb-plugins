@@ -5,30 +5,44 @@ import {
   LINK_BADGE_EXTRA_HEIGHT,
   MAX_AUTO_HEIGHT,
   MAX_COORD,
+  DEFAULT_FRAME_HEIGHT,
+  DEFAULT_FRAME_WIDTH,
+  GRID_SIZE,
   MAX_EDGES,
+  MAX_FRAME_SIZE,
+  MAX_FRAMES,
   MAX_NODES,
+  MIN_FRAME_HEIGHT,
+  MIN_FRAME_WIDTH,
   NODE_SIZES,
   SPACING_GAPS,
   computeNodeHeight,
   gapsFor,
   setDiagramSpacing,
   addChildNode,
+  addFrame,
   addFreeNode,
   assertValidDiagramGraph,
   autoLayout,
   connectNodes,
   createDefaultDiagram,
   deleteEdge,
+  deleteFrame,
   deleteNode,
   deleteNodes,
   diagramGraphIssues,
   duplicateNodes,
   findNode,
+  isNodeInsideFrame,
+  moveFrameWithNodes,
   moveNode,
   moveNodes,
   newDiagramId,
+  nodesInsideFrame,
   pasteClipboard,
+  resizeFrame,
   updateEdge,
+  updateFrame,
   updateNode,
   updateNodes,
 } from "../src/graph.ts";
@@ -462,6 +476,7 @@ describe("autoLayout cycle roots", () => {
       folderId: null,
       notes: "",
       spacing: "normal",
+      frames: [],
       createdAt: 1,
       updatedAt: 2,
     };
@@ -932,5 +947,286 @@ describe("schema limits and coordinate clamps", () => {
       kind: "diagram",
       id: "diag_other",
     });
+  });
+});
+
+describe("frames (zones)", () => {
+  function frameDoc(): DiagramDocument {
+    const base = createDefaultDiagram("Рамки", "diag_frames");
+    const inside: DiagramNode = {
+      id: "node_in",
+      text: "Внутри",
+      kind: "process",
+      color: "default",
+      x: 100,
+      y: 100,
+      width: 184,
+      height: 64,
+      manualPosition: false,
+      linkedTarget: null,
+    };
+    const outside: DiagramNode = {
+      ...inside,
+      id: "node_out",
+      x: 900,
+      y: 900,
+    };
+    return { ...base, nodes: [inside, outside] };
+  }
+
+  it("adds a default frame next to existing content", () => {
+    const doc = frameDoc();
+    const result = addFrame(doc);
+    expect(result.frameId).not.toBeNull();
+    const frame = result.doc.frames[0];
+    expect(frame).toBeDefined();
+    expect(frame?.width).toBe(DEFAULT_FRAME_WIDTH);
+    expect(frame?.height).toBe(DEFAULT_FRAME_HEIGHT);
+    expect(frame?.color).toBe("default");
+    // Placed beside the blocks, never on top of them.
+    expect((frame?.x ?? 0) >= 900 + 184).toBe(true);
+    expect(result.doc.updatedAt).toBeGreaterThanOrEqual(doc.updatedAt);
+  });
+
+  it("places the first frame at the top-left of an empty diagram", () => {
+    const empty: DiagramDocument = { ...frameDoc(), nodes: [] };
+    const result = addFrame(empty);
+    expect(result.doc.frames[0]).toMatchObject({ x: 120, y: 80 });
+  });
+
+  it("wraps the selected blocks with header room", () => {
+    const doc = frameDoc();
+    const result = addFrame(doc, { wrapNodeIds: ["node_in", "node_out"] });
+    const frame = result.doc.frames[0];
+    // Bounding box of both blocks plus 36/52/36 padding.
+    expect(frame?.x).toBe(100 - 36);
+    expect(frame?.y).toBe(100 - 52);
+    expect(frame?.width).toBe(900 + 184 + 36 - (100 - 36));
+    expect(frame?.height).toBe(900 + 64 + 36 - (100 - 52));
+  });
+
+  it("ignores unknown ids and respects MAX_FRAMES", () => {
+    const doc = frameDoc();
+    const wrappedUnknown = addFrame(doc, { wrapNodeIds: ["nope"] });
+    expect(wrappedUnknown.doc.frames[0]?.width).toBe(DEFAULT_FRAME_WIDTH);
+
+    let full = doc;
+    for (let index = 0; index < MAX_FRAMES; index += 1) {
+      const added = addFrame(full, { title: `Рамка ${index}` });
+      if (added.frameId === null) break;
+      full = added.doc;
+    }
+    expect(full.frames).toHaveLength(MAX_FRAMES);
+    const overflow = addFrame(full);
+    expect(overflow.frameId).toBeNull();
+    expect(overflow.doc).toBe(full);
+  });
+
+  it("detects blocks by their center", () => {
+    const frame = {
+      id: "f",
+      title: "Зона",
+      color: "blue" as const,
+      x: 0,
+      y: 0,
+      width: 300,
+      height: 200,
+    };
+    const node = (x: number, y: number): DiagramNode => ({
+      id: "n",
+      text: "",
+      kind: "process",
+      color: "default",
+      x,
+      y,
+      width: 100,
+      height: 50,
+      manualPosition: false,
+      linkedTarget: null,
+    });
+    // Center at (50, 25) — inside.
+    expect(isNodeInsideFrame(node(0, 0), frame)).toBe(true);
+    // Center at (350, 25) — outside on the right.
+    expect(isNodeInsideFrame(node(300, 0), frame)).toBe(false);
+    // Center exactly on the border counts as inside.
+    expect(isNodeInsideFrame(node(250, 0), frame)).toBe(true);
+
+    const doc: DiagramDocument = {
+      ...createDefaultDiagram("X", "diag_inside"),
+      frames: [frame],
+      nodes: [node(0, 0), node(400, 0)],
+    };
+    expect(nodesInsideFrame(doc, "f")).toEqual(["n"]);
+    expect(nodesInsideFrame(doc, "missing")).toEqual([]);
+  });
+
+  it("moves a frame together with its blocks and leaves others alone", () => {
+    const doc: DiagramDocument = {
+      ...frameDoc(),
+      frames: [
+        {
+          id: "f1",
+          title: "Зона",
+          color: "green",
+          x: 0,
+          y: 0,
+          width: 500,
+          height: 400,
+        },
+      ],
+    };
+    // Snap 13 → 12 so the frame and its block move by the same delta.
+    const moved = moveFrameWithNodes(doc, "f1", 13, -13);
+    expect(moved.frames[0]).toMatchObject({ x: 12, y: -12 });
+    const inside = moved.nodes.find((node) => node.id === "node_in");
+    expect(inside).toMatchObject({ x: 112, y: 88, manualPosition: true });
+    const outside = moved.nodes.find((node) => node.id === "node_out");
+    expect(outside).toMatchObject({ x: 900, y: 900, manualPosition: false });
+  });
+
+  it("clamps frame and block coordinates at the schema edge", () => {
+    const doc: DiagramDocument = {
+      ...frameDoc(),
+      frames: [
+        {
+          id: "f1",
+          title: "Зона",
+          color: "green",
+          x: MAX_COORD - 24,
+          y: MAX_COORD - 24,
+          width: 400,
+          height: 300,
+        },
+      ],
+      nodes: [
+        {
+          id: "node_in",
+          text: "Внутри",
+          kind: "process",
+          color: "default",
+          // Centers land exactly on the frame's left/top edges (inclusive).
+          x: MAX_COORD - 54,
+          y: MAX_COORD - 44,
+          width: 60,
+          height: 40,
+          manualPosition: false,
+          linkedTarget: null,
+        },
+      ],
+    };
+    const moved = moveFrameWithNodes(doc, "f1", 10_000, 10_000);
+    expect(moved.frames[0]?.x).toBe(MAX_COORD);
+    expect(moved.frames[0]?.y).toBe(MAX_COORD);
+    // The block moves by the SAME clamped delta as the frame.
+    expect(moved.nodes[0]?.x).toBe(MAX_COORD - 30);
+    expect(moved.nodes[0]?.y).toBe(MAX_COORD - 20);
+  });
+
+  it("moves frame and blocks by one shared feasible delta at the limit", () => {
+    const base = frameDoc();
+    const doc: DiagramDocument = {
+      ...base,
+      frames: [
+        {
+          id: "f1",
+          title: "Зона",
+          color: "green",
+          x: MAX_COORD - 500,
+          y: 0,
+          width: 600,
+          height: 400,
+        },
+      ],
+      nodes: [
+        {
+          id: "node_in",
+          text: "У предела",
+          kind: "process",
+          color: "default",
+          x: MAX_COORD,
+          y: 0,
+          width: 60,
+          height: 40,
+          manualPosition: false,
+          linkedTarget: null,
+        },
+      ],
+    };
+
+    // The block is already at the limit: a rightward drag is impossible, and
+    // it must not create an empty Undo step or desync the frame.
+    expect(moveFrameWithNodes(doc, "f1", 100, 0, false)).toBe(doc);
+
+    const left = moveFrameWithNodes(doc, "f1", -100, 0, false);
+    expect(left.frames[0]?.x).toBe(MAX_COORD - 600);
+    expect(left.nodes[0]?.x).toBe(MAX_COORD - 100);
+  });
+
+  it("ignores non-finite and unknown-frame moves", () => {
+    const doc = frameDoc();
+    expect(moveFrameWithNodes(doc, "missing", 10, 10)).toBe(doc);
+    const withFrame = addFrame(doc).doc;
+    expect(moveFrameWithNodes(withFrame, withFrame.frames[0]!.id, Number.NaN, 4)).toBe(withFrame);
+    expect(moveFrameWithNodes(withFrame, withFrame.frames[0]!.id, 0, 0)).toBe(withFrame);
+  });
+
+  it("resizes a frame within the min/max limits", () => {
+    const doc = addFrame(frameDoc()).doc;
+    const id = doc.frames[0]!.id;
+
+    const smaller = resizeFrame(doc, id, 10, 10);
+    expect(smaller.frames[0]).toMatchObject({
+      width: MIN_FRAME_WIDTH,
+      height: MIN_FRAME_HEIGHT,
+    });
+    const huge = resizeFrame(doc, id, 99_999, 99_999);
+    expect(huge.frames[0]).toMatchObject({
+      width: MAX_FRAME_SIZE,
+      height: MAX_FRAME_SIZE,
+    });
+    // Snapping to the grid keeps the handles predictable.
+    const snapped = resizeFrame(doc, id, 500, 300);
+    expect(snapped.frames[0]?.width % GRID_SIZE).toBe(0);
+    expect(snapped.frames[0]?.height % GRID_SIZE).toBe(0);
+    // Invalid input never corrupts the document.
+    expect(resizeFrame(doc, id, Number.NaN, 500)).toBe(doc);
+    expect(resizeFrame(doc, "missing", 500, 500)).toBe(doc);
+  });
+
+  it("renames, recolors and deletes a frame without touching blocks", () => {
+    const doc = addFrame(frameDoc()).doc;
+    const id = doc.frames[0]!.id;
+
+    const renamed = updateFrame(doc, id, { title: "Новая зона" });
+    expect(renamed.frames[0]?.title).toBe("Новая зона");
+    const longTitle = updateFrame(doc, id, { title: "x".repeat(500) });
+    expect(longTitle.frames[0]?.title).toHaveLength(200);
+    const recolored = updateFrame(doc, id, { color: "purple" });
+    expect(recolored.frames[0]?.color).toBe("purple");
+    expect(updateFrame(doc, id, { title: doc.frames[0]!.title })).toBe(doc);
+    expect(updateFrame(doc, "missing", { title: "x" })).toBe(doc);
+
+    const deleted = deleteFrame(doc, id);
+    expect(deleted.frames).toHaveLength(0);
+    // Blocks inside a deleted frame stay exactly where they were.
+    expect(deleted.nodes).toEqual(doc.nodes);
+    expect(deleteFrame(doc, "missing")).toBe(doc);
+  });
+
+  it("rejects duplicate frame ids and keeps old documents valid", () => {
+    const doc = addFrame(frameDoc()).doc;
+    const frame = doc.frames[0]!;
+    expect(() =>
+      assertValidDiagramGraph({ ...doc, frames: [frame, { ...frame }] }),
+    ).toThrow(/повторяющийся id рамки/u);
+    expect(() => assertValidDiagramGraph(doc)).not.toThrow();
+    // A document without frames (legacy shape) is still fine.
+    expect(
+      diagramGraphIssues({ ...doc, frames: [] }),
+    ).toEqual([]);
+  });
+
+  it("creates new diagrams with an empty frame list", () => {
+    expect(createDefaultDiagram().frames).toEqual([]);
   });
 });

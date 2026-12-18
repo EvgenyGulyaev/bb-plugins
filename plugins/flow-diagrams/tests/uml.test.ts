@@ -48,6 +48,7 @@ function makeDoc(
     folderId: null,
     notes: "",
     spacing: "normal",
+    frames: [],
     createdAt: 1,
     updatedAt: 2,
   };
@@ -701,5 +702,65 @@ describe("linkedTarget in imported JSON", () => {
     expect(() =>
       parseDiagramJson(exportDiagramJson(doc)),
     ).toThrow(/Некорректная диаграмма/u);
+  });
+});
+
+describe("frames in JSON import", () => {
+  const frame = {
+    id: "frame_json",
+    title: "Зона экспорта",
+    color: "amber" as const,
+    x: -120,
+    y: -80,
+    width: 480,
+    height: 320,
+  };
+
+  function docWithFrame(): DiagramDocument {
+    return {
+      ...makeDoc([["a", "Старт", "terminal"]], []),
+      frames: [frame],
+    };
+  }
+
+  it("round-trips frames through export and import", () => {
+    const parsed = parseDiagramJson(exportDiagramJson(docWithFrame()));
+    expect(parsed.frames).toEqual([frame]);
+  });
+
+  it("defaults to an empty frame list for legacy JSON", () => {
+    const raw = JSON.parse(exportDiagramJson(docWithFrame())) as Record<
+      string,
+      unknown
+    >;
+    delete raw.frames;
+    const parsed = parseDiagramJson(JSON.stringify(raw));
+    expect(parsed.frames).toEqual([]);
+  });
+
+  it("rejects a document with duplicate frame ids", () => {
+    const raw = JSON.parse(exportDiagramJson(docWithFrame())) as Record<
+      string,
+      unknown
+    >;
+    raw.frames = [frame, { ...frame }];
+    expect(() => parseDiagramJson(JSON.stringify(raw))).toThrow(
+      /повторяющийся id рамки/u,
+    );
+  });
+
+  it("rejects a frame outside the schema limits", () => {
+    const raw = JSON.parse(exportDiagramJson(docWithFrame())) as Record<
+      string,
+      unknown
+    >;
+    raw.frames = [{ ...frame, width: 10 }];
+    expect(() => parseDiagramJson(JSON.stringify(raw))).toThrow(
+      /Некорректная диаграмма/u,
+    );
+    raw.frames = [{ ...frame, color: "chartreuse" }];
+    expect(() => parseDiagramJson(JSON.stringify(raw))).toThrow(
+      /Некорректная диаграмма/u,
+    );
   });
 });

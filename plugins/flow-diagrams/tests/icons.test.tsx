@@ -127,6 +127,21 @@ describe("search, selection and link glyphs", () => {
     }
   });
 
+  it("bundles the frame, minimap and clipboard glyphs", () => {
+    for (const name of ["Frame", "Map", "ClipboardCopy"] as const) {
+      const { container, unmount } = render(<Icon name={name} />);
+      const svg = container.querySelector(`svg[data-icon="${name}"]`);
+      expect(svg, `missing ${name}`).not.toBeNull();
+      expect(svg?.getAttribute("data-icon-root")).toBe("");
+      expect(svg?.getAttribute("aria-hidden")).toBe("true");
+      expect(
+        svg?.children.length,
+        `empty drawing for ${name}`,
+      ).toBeGreaterThan(0);
+      unmount();
+    }
+  });
+
   it("bundles the image-upload glyph", () => {
     const { container } = render(<Icon name="ImagePlus" />);
     const svg = container.querySelector('svg[data-icon="ImagePlus"]');

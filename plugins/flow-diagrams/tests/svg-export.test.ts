@@ -48,6 +48,7 @@ function makeDoc(overrides: Partial<DiagramDocument> = {}): DiagramDocument {
     folderId: null,
     notes: "",
     spacing: "normal",
+    frames: [],
     createdAt: 1,
     updatedAt: 2,
     ...overrides,
@@ -265,5 +266,91 @@ describe("decision clipping", () => {
     const svg = toStandaloneSvg(doc);
     expect(svg).toContain('<clipPath id="flow-clip-0"><polygon');
     expect(svg).not.toContain('<clipPath id="flow-clip-0"><rect');
+  });
+});
+
+describe("frames in SVG export", () => {
+  const frame = {
+    id: "frame_zone",
+    title: 'Зона <b> & "кавычки"',
+    color: "blue" as const,
+    x: -420,
+    y: -180,
+    width: 640,
+    height: 420,
+  };
+
+  it("draws frames behind every edge and block", () => {
+    const svg = toStandaloneSvg(makeDoc({ frames: [frame] }));
+    const frameAt = svg.indexOf('stroke-dasharray="6 4"');
+    const edgeAt = svg.indexOf('marker-end="url(#flow-arrow)"');
+    // The first block's label only appears once: inside its own text group.
+    const nodeAt = svg.indexOf("Процесс");
+    expect(frameAt).toBeGreaterThan(-1);
+    expect(edgeAt).toBeGreaterThan(-1);
+    expect(nodeAt).toBeGreaterThan(-1);
+    expect(frameAt).toBeLessThan(edgeAt);
+    expect(frameAt).toBeLessThan(nodeAt);
+    expect(svg).toContain('rx="14"');
+  });
+
+  it("escapes the frame title inside the header pill", () => {
+    const svg = toStandaloneSvg(makeDoc({ frames: [frame] }));
+    expect(svg).not.toContain("<b>");
+    expect(svg).toContain("&lt;b&gt;");
+    expect(svg).toContain("&amp;");
+    expect(svg).toContain("Зона");
+  });
+
+  it("includes frames in the viewBox bounds", () => {
+    const plain = toStandaloneSvg(makeDoc());
+    const withFrame = toStandaloneSvg(makeDoc({ frames: [frame] }));
+    const size = (svg: string): { width: number; height: number } => {
+      const match = /<svg[^>]*width="(\d+)" height="(\d+)"/u.exec(svg);
+      return {
+        width: Number(match?.[1] ?? 0),
+        height: Number(match?.[2] ?? 0),
+      };
+    };
+    expect(size(withFrame).width).toBeGreaterThan(size(plain).width);
+    expect(size(withFrame).height).toBeGreaterThan(size(plain).height);
+  });
+
+  it("fits a long frame title inside a narrow frame", () => {
+    const narrow = {
+      ...frame,
+      x: 0,
+      y: 0,
+      width: 160,
+      height: 120,
+      title: "Очень длинное название зоны для узкой рамки",
+    };
+    const svg = toStandaloneSvg(makeDoc({ frames: [narrow] }));
+    const pill = /<rect x="10" y="10" width="([\d.]+)" height="22" rx="11"/u.exec(
+      svg,
+    );
+    expect(pill).not.toBeNull();
+    const width = Number(pill?.[1]);
+    // Fits inside the 160 px frame with 10 px margins on both sides.
+    expect(width).toBeLessThanOrEqual(140);
+    expect(width).toBeGreaterThanOrEqual(40);
+    // The label is truncated instead of bleeding out of the pill.
+    expect(svg).toContain("…");
+  });
+
+  it("omits the background rect for a transparent export", () => {
+    const opaque = toStandaloneSvg(makeDoc());
+    expect(opaque).toContain('fill="#f8fafc"');
+    const transparent = toStandaloneSvg(makeDoc(), { transparent: true });
+    expect(transparent).not.toContain('fill="#f8fafc"');
+    // Content is untouched: blocks and edges are still exported.
+    expect(transparent).toContain("<path d=");
+    expect(transparent).toContain('rx="12"');
+    expect(
+      toStandaloneSvg(makeDoc({ frames: [frame] }), {
+        theme: "dark",
+        transparent: true,
+      }),
+    ).not.toContain('fill="#0f172a"');
   });
 });

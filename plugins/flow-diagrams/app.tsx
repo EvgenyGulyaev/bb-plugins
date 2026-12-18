@@ -21,19 +21,24 @@ import {
 } from "./src/assets.ts";
 import {
   addChildNode,
+  addFrame,
   addFreeNode,
   autoLayout,
   connectNodes,
   createDefaultDiagram,
   deleteEdge,
+  deleteFrame,
   deleteNode,
   deleteNodes,
   duplicateNodes,
+  moveFrameWithNodes,
   moveNodes,
   newDiagramId,
   pasteClipboard,
+  resizeFrame,
   setDiagramSpacing,
   updateEdge,
+  updateFrame,
   updateNode,
   updateNodes,
 } from "./src/graph.ts";
@@ -45,6 +50,7 @@ import {
 import type { SearchHit } from "./src/search.ts";
 import {
   buildExportPayload,
+  copyPngToClipboard,
   type ExportFormat,
   type ExportPayload,
   fileSlug,
@@ -142,6 +148,12 @@ const EXPORTS: ReadonlyArray<{
 }> = [
   { format: "svg", label: "SVG", icon: "FileImage", hint: "Векторная схема .svg" },
   { format: "png", label: "PNG (2×)", icon: "Image", hint: "Растровая схема .png в 2×" },
+  {
+    format: "png-transparent",
+    label: "PNG (прозрачный фон, 2×)",
+    icon: "Image",
+    hint: "Растровая схема без фона .png в 2×",
+  },
   {
     format: "puml-activity",
     label: "PlantUML Activity",
@@ -344,6 +356,9 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+  const [selectedFrameId, setSelectedFrameId] = useState<string | null>(null);
+  const [copyingPng, setCopyingPng] = useState(false);
+  const [pngCopied, setPngCopied] = useState(false);
   const [connectingFrom, setConnectingFrom] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [focusNodeRequest, setFocusNodeRequest] = useState<{
@@ -533,6 +548,9 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
   const noteLoadSeqRef = useRef(0);
   const noteDebounceTimerRef = useRef<number | null>(null);
   const backlinksTimerRef = useRef<number | null>(null);
+  const pngCopiedTimerRef = useRef<number | null>(null);
+  const copyingPngRef = useRef(false);
+  const appMountedRef = useRef(true);
   const debounceTimerRef = useRef<number | null>(null);
   const bootstrappedRef = useRef(false);
   const initialSubPathRef = useRef(subPath);
@@ -577,6 +595,7 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
   const clearSelection = useCallback(() => {
     setSelectedNodeIds([]);
     setSelectedEdgeId(null);
+    setSelectedFrameId(null);
     setConnectingFrom(null);
   }, []);
 
@@ -634,6 +653,12 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
       const next = previous.filter((id) => existing.has(id));
       return next.length === previous.length ? previous : next;
     });
+    // Undo/redo or a remote reload can drop the selected frame entirely.
+    setSelectedFrameId((previous) =>
+      previous !== null && !doc.frames.some((frame) => frame.id === previous)
+        ? null
+        : previous,
+    );
   }, [doc]);
 
   useEffect(() => {
@@ -1068,12 +1093,24 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
     return clearNoteDebounce;
   }, [activeNote, performNoteSave, clearNoteDebounce]);
 
+  // Guard every async UI update (clipboard, timers) after the panel is gone.
+  useEffect(() => {
+    appMountedRef.current = true;
+    return () => {
+      appMountedRef.current = false;
+    };
+  }, []);
+
   // A debounced backlink refresh must not fire after the panel is gone.
   useEffect(
     () => () => {
       if (backlinksTimerRef.current !== null) {
         window.clearTimeout(backlinksTimerRef.current);
         backlinksTimerRef.current = null;
+      }
+      if (pngCopiedTimerRef.current !== null) {
+        window.clearTimeout(pngCopiedTimerRef.current);
+        pngCopiedTimerRef.current = null;
       }
     },
     [],
@@ -1845,10 +1882,23 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
   const selectNodes = useCallback((ids: string[]) => {
     setSelectedNodeIds(ids);
     if (ids.length > 0) setSelectedEdgeId(null);
+    // Blocks and a frame are never selected together: one undo target at a time.
+    setSelectedFrameId(null);
+  }, []);
+
+  /** A frame selection owns the canvas selection and the Del target. */
+  const selectFrame = useCallback((frameId: string | null) => {
+    setSelectedFrameId(frameId);
+    if (frameId !== null) {
+      setSelectedNodeIds([]);
+      setSelectedEdgeId(null);
+      setConnectingFrom(null);
+    }
   }, []);
 
   const toggleNodeSelection = useCallback((nodeId: string) => {
     setSelectedEdgeId(null);
+    setSelectedFrameId(null);
     setConnectingFrom(null);
     setSelectedNodeIds((previous) =>
       previous.includes(nodeId)
@@ -1913,7 +1963,77 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
     return true;
   }, [applyDoc]);
 
+  /** Adds a frame; wraps the selection when asked and selects the new frame. */
+  const createFrame = useCallback(
+    (wrap: boolean) => {
+      const current = docRef.current;
+      if (current === null) return;
+      const wrapNodeIds = wrap ? selectedNodeIds : [];
+      const result = addFrame(
+        current,
+        wrapNodeIds.length > 0 ? { wrapNodeIds } : {},
+      );
+      if (result.frameId === null) {
+        toast.error("Достигнут предел: 200 рамок на диаграмму");
+        return;
+      }
+      applyDoc(result.doc);
+      setSelectedFrameId(result.frameId);
+      setSelectedNodeIds([]);
+      setSelectedEdgeId(null);
+      if (wrapNodeIds.length > 0) {
+        toast.success(`В рамку объединено блоков: ${wrapNodeIds.length}`);
+      }
+    },
+    [applyDoc, selectedNodeIds],
+  );
+
+  const deleteSelectedFrame = useCallback(
+    (frameId: string) => {
+      mutate((current) => deleteFrame(current, frameId));
+      setSelectedFrameId((previous) => (previous === frameId ? null : previous));
+    },
+    [mutate],
+  );
+
+  const copyPng = useCallback(
+    async (transparent: boolean) => {
+      const current = docRef.current;
+      // Rasterizing takes a moment: a second click must not start a second run.
+      if (current === null || copyingPngRef.current) return;
+      copyingPngRef.current = true;
+      setCopyingPng(true);
+      try {
+        await copyPngToClipboard(current, {
+          theme: exportTheme(),
+          transparent,
+        });
+        if (!appMountedRef.current) return;
+        setPngCopied(true);
+        if (pngCopiedTimerRef.current !== null) {
+          window.clearTimeout(pngCopiedTimerRef.current);
+        }
+        pngCopiedTimerRef.current = window.setTimeout(() => {
+          pngCopiedTimerRef.current = null;
+          if (appMountedRef.current) setPngCopied(false);
+        }, 1_800);
+        toast.success("PNG скопирован в буфер обмена");
+      } catch (cause) {
+        if (appMountedRef.current) report(cause);
+      } finally {
+        copyingPngRef.current = false;
+        if (appMountedRef.current) setCopyingPng(false);
+      }
+    },
+    [report],
+  );
+
   const deleteSelection = useCallback(() => {
+    // A selected frame wins: Del removes the zone and keeps every block.
+    if (selectedFrameId !== null && selectedNodeIds.length === 0) {
+      deleteSelectedFrame(selectedFrameId);
+      return;
+    }
     if (selectedNodeIds.length > 0) {
       deleteSelectionNodes(selectedNodeIds);
       return;
@@ -1923,7 +2043,14 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
       mutate((current) => deleteEdge(current, id));
       setSelectedEdgeId(null);
     }
-  }, [deleteSelectionNodes, mutate, selectedNodeIds, selectedEdgeId]);
+  }, [
+    deleteSelectionNodes,
+    deleteSelectedFrame,
+    mutate,
+    selectedFrameId,
+    selectedNodeIds,
+    selectedEdgeId,
+  ]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -2004,6 +2131,8 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
         event.preventDefault();
         setSelectedNodeIds(current.nodes.map((node) => node.id));
         setSelectedEdgeId(null);
+        // Never show the frame toolbar next to the multi-select toolbar.
+        setSelectedFrameId(null);
         return;
       }
       if (event.key === "Delete" || event.key === "Backspace") {
@@ -2018,6 +2147,7 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
     redo,
     deleteSelection,
     clearSelection,
+    selectedFrameId,
     selectedNodeIds,
     duplicateSelection,
     copySelection,
@@ -3293,6 +3423,25 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
                 />
               </Button>
             </ActionTooltip>
+            <ActionTooltip label="Скопировать схему как PNG-картинку в буфер обмена">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void copyPng(false)}
+                disabled={doc === null || copyingPng}
+                aria-label="Скопировать PNG"
+                className={cn(pngCopied && "text-primary")}
+              >
+                <Icon
+                  name={pngCopied ? "Check" : "ClipboardCopy"}
+                  className="size-4"
+                />
+                <span className="hidden sm:inline">
+                  {pngCopied ? "Скопирован" : "PNG"}
+                </span>
+              </Button>
+            </ActionTooltip>
             <div className="relative">
               <ActionTooltip label="Сохранить диаграмму или заметки в файл">
                 <Button
@@ -3320,6 +3469,43 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
                     role="menu"
                     className="absolute right-0 top-full z-50 mt-1 w-72 rounded-lg border border-border bg-card p-1 shadow-lg"
                   >
+                    <ActionTooltip label="Скопировать PNG текущей темы в буфер обмена">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={copyingPng}
+                        onClick={() => {
+                          setExportOpen(false);
+                          void copyPng(false);
+                        }}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <Icon
+                          name="ClipboardCopy"
+                          className="size-4 shrink-0 text-muted-foreground"
+                        />
+                        Копировать PNG в буфер
+                      </button>
+                    </ActionTooltip>
+                    <ActionTooltip label="Скопировать PNG с прозрачным фоном">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={copyingPng}
+                        onClick={() => {
+                          setExportOpen(false);
+                          void copyPng(true);
+                        }}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <Icon
+                          name="ClipboardCopy"
+                          className="size-4 shrink-0 text-muted-foreground"
+                        />
+                        Копировать PNG (прозрачный фон)
+                      </button>
+                    </ActionTooltip>
+                    <div className="my-1 h-px bg-border" role="separator" />
                     {EXPORTS.map((entry) => (
                       <ActionTooltip
                         key={entry.format}
@@ -3390,6 +3576,7 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
               doc={doc}
               selectedNodeIds={selectedNodeIds}
               selectedEdgeId={selectedEdgeId}
+              selectedFrameId={selectedFrameId}
               connectingFrom={connectingFrom}
               focusNodeRequest={focusNodeRequest}
               wikiTargets={wikiTargets}
@@ -3397,7 +3584,10 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
               onToggleNodeSelection={toggleNodeSelection}
               onSelectEdge={(id) => {
                 setSelectedEdgeId(id);
-                if (id !== null) setSelectedNodeIds([]);
+                if (id !== null) {
+                  setSelectedNodeIds([]);
+                  setSelectedFrameId(null);
+                }
               }}
               onAddChild={(nodeId) =>
                 mutate(
@@ -3452,6 +3642,22 @@ function DiagramsPage({ subPath }: { subPath?: string }) {
               onCreateLinkedNote={(nodeId, title) =>
                 void createLinkedNote(nodeId, title)
               }
+              onSelectFrame={selectFrame}
+              onAddFrame={createFrame}
+              onMoveFrame={(frameId, dx, dy, snap) =>
+                mutate((current) =>
+                  moveFrameWithNodes(current, frameId, dx, dy, snap),
+                )
+              }
+              onResizeFrame={(frameId, width, height, snap) =>
+                mutate((current) =>
+                  resizeFrame(current, frameId, width, height, snap),
+                )
+              }
+              onUpdateFrame={(frameId, patch) =>
+                mutate((current) => updateFrame(current, frameId, patch))
+              }
+              onDeleteFrame={deleteSelectedFrame}
             />
           )}
         </div>

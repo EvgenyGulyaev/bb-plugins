@@ -1,12 +1,27 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, waitFor, within } from "@testing-library/react";
+import {
+  cleanup,
+  configure,
+  fireEvent,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import type { RenderedSlot } from "@get-bb/plugin-sdk/testing/app";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { findBacklinks } from "../src/backlinks.ts";
 import { createDefaultDiagram } from "../src/graph.ts";
 import { searchStore } from "../src/search.ts";
 import {
+  clampOverlayPosition,
   shapePath,
   terminalShapeRadius,
 } from "../src/ui/DiagramCanvas.tsx";
@@ -22,6 +37,10 @@ import {
   summarizeDiagram,
   summarizeNote,
 } from "../src/types.ts";
+
+// The app autosaves on a 700 ms debounce, so a 1 s default would race a busy
+// CI host: give every `waitFor` room for the save plus the re-render.
+configure({ asyncUtilTimeout: 4_000 });
 
 // Modules touching @get-bb/plugin-sdk/app bind the runtime at import time, so
 // app.tsx may only be imported after loadPluginApp installed it.
@@ -84,6 +103,8 @@ function mount(
     assetSaveDelayMs?: number;
     backlinksDelayMs?: number;
     firstNodePatch?: Partial<DiagramDocument["nodes"][number]>;
+    /** Patched LAST, so a test can build a frame-only / empty document. */
+    firstDocPatch?: Partial<DiagramDocument>;
   } = {},
 ): Mounted {
   const baseFirst = createDefaultDiagram("Первая", "diag_a");
@@ -98,6 +119,7 @@ function mount(
           })),
     notes: options.diagramNotes ?? "",
     folderId: options.diagramFolderId ?? null,
+    ...(options.firstDocPatch ?? {}),
   };
   const second = createDefaultDiagram("Вторая", "diag_b");
   const docs = new Map<string, DiagramDocument>([
@@ -1735,9 +1757,13 @@ describe("block spacing", () => {
     // The chosen density reaches `diagrams_save`.
     fireEvent.click(spacingButton(mounted, "Обычно"));
     mounted.slot.lifecycle.unmount();
-    await waitFor(() => {
-      expect(mounted.saves.at(-1)?.spacing).toBe("compact");
-    });
+    // The last save rides the 700 ms autosave debounce; allow for a slow host.
+    await waitFor(
+      () => {
+        expect(mounted.saves.at(-1)?.spacing).toBe("compact");
+      },
+      { timeout: 4_000 },
+    );
   });
 });
 
@@ -3136,7 +3162,9 @@ describe("review regressions: async uploads and backlinks", () => {
       const mounted = mount({
         diagramNotes: "См. [[Идеи]]",
         standaloneNotes: [NOTE, other],
-        backlinksDelayMs: 120,
+        // Long enough that the stale-row check provably runs while the next
+        // document's backlinks are still in flight, even on a slow host.
+        backlinksDelayMs: 900,
       });
       fireEvent.click(
         await mounted.slot.findByLabelText("Открыть заметку «Идеи»"),
@@ -3149,14 +3177,20 @@ describe("review regressions: async uploads and backlinks", () => {
         await mounted.slot.findByLabelText("Открыть заметку «Другая»"),
       );
       // The new note is already on screen while its backlinks are still loading
-      // (120 ms): the previous document's row must be gone by then.
+      // (900 ms): the previous document's row must be gone before the response.
       await waitFor(() => {
         const area = mounted.slot.getByLabelText(
           "Текст заметки Markdown",
         ) as HTMLTextAreaElement;
         expect(area.value).toBe("# Другая\n");
       });
-      expect(mounted.slot.queryByLabelText(stale)).toBeNull();
+      await waitFor(
+        () => {
+          expect(mounted.slot.queryByLabelText(stale)).toBeNull();
+        },
+        // Well under the 900 ms response: only the reset can explain this.
+        { timeout: 500, interval: 20 },
+      );
       await mounted.slot.findByText("Ссылаются сюда (0)");
       mounted.slot.lifecycle.unmount();
     } finally {
@@ -3262,5 +3296,761 @@ describe("review regressions: autocomplete and upload counters", () => {
     } finally {
       restore();
     }
+  });
+});
+
+describe("frames (zones) on the canvas", () => {
+  async function selectTwo(mounted: Mounted): Promise<void> {
+    await selectRoot(mounted);
+    fireEvent.click(
+      await mounted.slot.findByRole("button", { name: "Добавить ветку" }),
+    );
+    const child = await mounted.slot.findByRole("button", {
+      name: "Блок: Новый блок",
+    });
+    fireEvent.pointerDown(child, {
+      button: 0,
+      pointerId: 21,
+      shiftKey: true,
+    });
+  }
+
+  function frameHeader(): HTMLElement {
+    const header = document.querySelector(
+      "[data-flow-frame-header]",
+    ) as HTMLElement | null;
+    expect(header, "нет заголовка рамки").not.toBeNull();
+    return header as HTMLElement;
+  }
+
+  it("adds a standalone frame, selects it and saves it", async () => {
+    const mounted = mount();
+    await mounted.slot.findByRole("button", { name: "Блок: Старт" });
+
+    fireEvent.click(await mounted.slot.findByLabelText("Добавить рамку"));
+    await waitFor(() => {
+      expect(document.querySelector("[data-flow-frame]")).not.toBeNull();
+    });
+    // Frames paint below the edge SVG (z-index 2) and the blocks (10/20).
+    expect(
+      (document.querySelector("[data-flow-frame]") as HTMLElement).style
+        .zIndex,
+    ).toBe("1");
+    // The new frame owns the selection: its toolbar is visible.
+    await mounted.slot.findByLabelText("Удалить рамку");
+    // Selecting a block clears the frame selection and its toolbar.
+    await selectRoot(mounted);
+    await waitFor(() => {
+      expect(mounted.slot.queryByLabelText("Удалить рамку")).toBeNull();
+    });
+
+    mounted.slot.lifecycle.unmount();
+    await waitFor(() => expect(mounted.saves.length).toBeGreaterThan(0));
+    const saved = mounted.saves.at(-1) as DiagramDocument;
+    expect(saved.frames).toHaveLength(1);
+    expect(saved.nodes).toHaveLength(1);
+  });
+
+  it("wraps the multi-selection with «В рамку»", async () => {
+    const mounted = mount();
+    await selectTwo(mounted);
+    expect(mounted.slot.getByText("Выбрано: 2")).toBeTruthy();
+
+    fireEvent.click(
+      await mounted.slot.findByLabelText(
+        "Объединить выбранные блоки в рамку",
+      ),
+    );
+    await waitFor(() => {
+      expect(document.querySelector("[data-flow-frame]")).not.toBeNull();
+    });
+
+    mounted.slot.lifecycle.unmount();
+    await waitFor(() => expect(mounted.saves.length).toBeGreaterThan(0));
+    const saved = mounted.saves.at(-1) as DiagramDocument;
+    expect(saved.frames).toHaveLength(1);
+    const frame = saved.frames[0];
+    // The frame covers both blocks with header padding.
+    for (const node of saved.nodes) {
+      expect(node.x).toBeGreaterThanOrEqual((frame?.x ?? 0));
+      expect(node.y).toBeGreaterThanOrEqual((frame?.y ?? 0));
+      expect(node.x + node.width).toBeLessThanOrEqual(
+        (frame?.x ?? 0) + (frame?.width ?? 0),
+      );
+      expect(node.y + node.height).toBeLessThanOrEqual(
+        (frame?.y ?? 0) + (frame?.height ?? 0),
+      );
+    }
+  });
+
+  it("drags a frame together with the blocks inside it", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    fireEvent.click(await mounted.slot.findByLabelText("Добавить рамку"));
+    const header = frameHeader();
+
+    fireEvent.pointerDown(header, {
+      button: 0,
+      pointerId: 31,
+      clientX: 100,
+      clientY: 100,
+    });
+    fireEvent.pointerMove(header, {
+      pointerId: 31,
+      clientX: 160,
+      clientY: 124,
+    });
+    fireEvent.pointerUp(header, {
+      pointerId: 31,
+      clientX: 160,
+      clientY: 124,
+    });
+
+    mounted.slot.lifecycle.unmount();
+    await waitFor(() => expect(mounted.saves.length).toBeGreaterThan(0));
+    const saved = mounted.saves.at(-1) as DiagramDocument;
+    // 60/24 px of drag at scale 1, snapped to the 12 px grid.
+    expect(saved.nodes[0]?.x).toBe(60);
+    expect(saved.nodes[0]?.y).toBe(24);
+    expect(saved.nodes[0]?.manualPosition).toBe(true);
+    // The wrapping frame starts 36/52 px above the block (header room).
+    expect(saved.frames[0]?.x).toBe(-36 + 60);
+    expect(saved.frames[0]?.y).toBe(-52 + 24);
+  });
+
+  it("cancels a frame drag without committing it", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    fireEvent.click(await mounted.slot.findByLabelText("Добавить рамку"));
+    const header = frameHeader();
+
+    fireEvent.pointerDown(header, {
+      button: 0,
+      pointerId: 32,
+      clientX: 100,
+      clientY: 100,
+    });
+    fireEvent.pointerMove(header, {
+      pointerId: 32,
+      clientX: 200,
+      clientY: 200,
+    });
+    fireEvent.pointerCancel(header, { pointerId: 32 });
+
+    mounted.slot.lifecycle.unmount();
+    await waitFor(() => expect(mounted.saves.length).toBeGreaterThan(0));
+    const saved = mounted.saves.at(-1) as DiagramDocument;
+    expect(saved.nodes[0]?.x).toBe(0);
+    expect(saved.frames[0]?.x).toBe(-36);
+  });
+
+  it("resizes a frame from the bottom-right grip and cancels cleanly", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    fireEvent.click(await mounted.slot.findByLabelText("Добавить рамку"));
+
+    const frameElement = document.querySelector(
+      "[data-flow-frame]",
+    ) as HTMLElement;
+    const startWidth = Number.parseFloat(frameElement.style.width);
+
+    const grip = document.querySelector(
+      "[data-flow-frame-resize]",
+    ) as HTMLElement;
+    fireEvent.pointerDown(grip, {
+      button: 0,
+      pointerId: 51,
+      clientX: 100,
+      clientY: 100,
+    });
+    fireEvent.pointerMove(grip, {
+      pointerId: 51,
+      clientX: 220,
+      clientY: 180,
+    });
+    await waitFor(() => {
+      const current = document.querySelector(
+        "[data-flow-frame]",
+      ) as HTMLElement;
+      expect(Number.parseFloat(current.style.width)).toBeGreaterThan(startWidth);
+    });
+    fireEvent.pointerUp(grip, {
+      pointerId: 51,
+      clientX: 220,
+      clientY: 180,
+    });
+
+    mounted.slot.lifecycle.unmount();
+    await waitFor(() => expect(mounted.saves.length).toBeGreaterThan(0));
+    const saved = mounted.saves.at(-1) as DiagramDocument;
+    expect(saved.frames[0]?.width).toBeGreaterThan(startWidth);
+    expect(saved.frames[0]?.width % 12).toBe(0);
+  });
+
+  it("cancels a frame resize without committing it", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    fireEvent.click(await mounted.slot.findByLabelText("Добавить рамку"));
+    const startWidth = Number.parseFloat(
+      (document.querySelector("[data-flow-frame]") as HTMLElement).style.width,
+    );
+
+    const grip = document.querySelector(
+      "[data-flow-frame-resize]",
+    ) as HTMLElement;
+    fireEvent.pointerDown(grip, {
+      button: 0,
+      pointerId: 52,
+      clientX: 100,
+      clientY: 100,
+    });
+    fireEvent.pointerMove(grip, {
+      pointerId: 52,
+      clientX: 260,
+      clientY: 220,
+    });
+    fireEvent.pointerCancel(grip, { pointerId: 52 });
+
+    mounted.slot.lifecycle.unmount();
+    await waitFor(() => expect(mounted.saves.length).toBeGreaterThan(0));
+    const saved = mounted.saves.at(-1) as DiagramDocument;
+    expect(saved.frames[0]?.width).toBe(startWidth);
+  });
+
+  it("renames a frame inline and recolors it", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    fireEvent.click(await mounted.slot.findByLabelText("Добавить рамку"));
+
+    fireEvent.doubleClick(frameHeader());
+    const input = await mounted.slot.findByLabelText("Название рамки");
+    fireEvent.change(input, { target: { value: "Платежи" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await mounted.slot.findByText("Платежи");
+
+    fireEvent.click(
+      await mounted.slot.findByLabelText("Цвет рамки: Синий"),
+    );
+
+    mounted.slot.lifecycle.unmount();
+    await waitFor(() => expect(mounted.saves.length).toBeGreaterThan(0));
+    const saved = mounted.saves.at(-1) as DiagramDocument;
+    expect(saved.frames[0]?.title).toBe("Платежи");
+    expect(saved.frames[0]?.color).toBe("blue");
+  });
+
+  it("deletes a frame with Delete but keeps its blocks, and Undo restores it", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    fireEvent.click(await mounted.slot.findByLabelText("Добавить рамку"));
+    await mounted.slot.findByLabelText("Удалить рамку");
+
+    fireEvent.keyDown(window, { key: "Delete" });
+    await waitFor(() => {
+      expect(document.querySelector("[data-flow-frame]")).toBeNull();
+    });
+    // The block inside the frame is untouched.
+    expect(
+      mounted.slot.getByRole("button", { name: "Блок: Старт" }),
+    ).toBeTruthy();
+
+    fireEvent.click(mounted.slot.getByLabelText("Отменить (⌘Z)"));
+    await waitFor(() => {
+      expect(document.querySelector("[data-flow-frame]")).not.toBeNull();
+    });
+
+    mounted.slot.lifecycle.unmount();
+    await waitFor(() => expect(mounted.saves.length).toBeGreaterThan(0));
+    const saved = mounted.saves.at(-1) as DiagramDocument;
+    expect(saved.frames).toHaveLength(1);
+    expect(saved.nodes).toHaveLength(1);
+  });
+
+  it("deletes a frame from its own toolbar", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    fireEvent.click(await mounted.slot.findByLabelText("Добавить рамку"));
+
+    fireEvent.click(await mounted.slot.findByLabelText("Удалить рамку"));
+    await waitFor(() => {
+      expect(document.querySelector("[data-flow-frame]")).toBeNull();
+    });
+    expect(
+      mounted.slot.getByRole("button", { name: "Блок: Старт" }),
+    ).toBeTruthy();
+  });
+});
+
+describe("minimap", () => {
+  it("renders by default, pans the canvas and toggles off", async () => {
+    const mounted = mount();
+    await mounted.slot.findByRole("button", { name: "Блок: Старт" });
+    expect(mounted.slot.getByLabelText("Мини-карта холста")).toBeTruthy();
+
+    const world = document.querySelector(
+      "[data-flow-world]",
+    ) as HTMLElement | null;
+    expect(world).not.toBeNull();
+    const before = (world as HTMLElement).style.transform;
+
+    const overview = mounted.slot.getByLabelText("Обзор диаграммы");
+    fireEvent.pointerDown(overview, {
+      button: 0,
+      pointerId: 41,
+      clientX: 40,
+      clientY: 40,
+    });
+    fireEvent.pointerUp(overview, {
+      button: 0,
+      pointerId: 41,
+      clientX: 40,
+      clientY: 40,
+    });
+    await waitFor(() => {
+      expect((world as HTMLElement).style.transform).not.toBe(before);
+    });
+
+    fireEvent.click(mounted.slot.getByLabelText("Мини-карта"));
+    await waitFor(() => {
+      expect(mounted.slot.queryByLabelText("Мини-карта холста")).toBeNull();
+    });
+    expect(window.localStorage.getItem("bb:flow-diagrams:minimap")).toBe("off");
+
+    fireEvent.click(mounted.slot.getByLabelText("Мини-карта"));
+    await waitFor(() => {
+      expect(mounted.slot.getByLabelText("Мини-карта холста")).toBeTruthy();
+    });
+    expect(window.localStorage.getItem("bb:flow-diagrams:minimap")).toBe("on");
+  });
+});
+
+describe("copy PNG to clipboard", () => {
+  const proto = window.HTMLCanvasElement.prototype as unknown as Record<
+    string,
+    unknown
+  >;
+  let previousGetContext: unknown;
+  let previousToBlob: unknown;
+  const write = vi.fn(async () => undefined);
+  let lastItems: Record<string, Blob> | null = null;
+
+  beforeEach(() => {
+    previousGetContext = proto.getContext;
+    previousToBlob = proto.toBlob;
+    proto.getContext = () => ({
+      scale: () => undefined,
+      drawImage: () => undefined,
+    });
+    proto.toBlob = (callback: (blob: Blob | null) => void) => {
+      callback(new Blob(["png-bytes"], { type: "image/png" }));
+    };
+
+    class FakeImage {
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      decoding = "";
+      naturalWidth = 800;
+      naturalHeight = 600;
+      set src(_value: string) {
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    vi.stubGlobal("Image", FakeImage);
+
+    class FakeClipboardItem {
+      constructor(items: Record<string, Blob>) {
+        lastItems = items;
+      }
+    }
+    vi.stubGlobal("ClipboardItem", FakeClipboardItem);
+    write.mockClear();
+    lastItems = null;
+    vi.stubGlobal("navigator", { clipboard: { write } });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    proto.getContext = previousGetContext;
+    proto.toBlob = previousToBlob;
+  });
+
+  it("copies a PNG from the toolbar button and shows feedback", async () => {
+    const mounted = mount();
+    await mounted.slot.findByRole("button", { name: "Блок: Старт" });
+    fireEvent.click(await mounted.slot.findByLabelText("Скопировать PNG"));
+
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+    expect(Object.keys(lastItems ?? {})).toEqual(["image/png"]);
+    expect(lastItems?.["image/png"]?.type).toBe("image/png");
+    await mounted.slot.findByText("Скопирован");
+  });
+
+  it("copies a transparent PNG from the save menu", async () => {
+    const mounted = mount();
+    await mounted.slot.findByRole("button", { name: "Блок: Старт" });
+    fireEvent.click(
+      await mounted.slot.findByRole("button", { name: /^Сохранить$/u }),
+    );
+    expect(
+      await mounted.slot.findByRole("menuitem", {
+        name: "Копировать PNG в буфер",
+      }),
+    ).toBeTruthy();
+    fireEvent.click(
+      mounted.slot.getByRole("menuitem", {
+        name: "Копировать PNG (прозрачный фон)",
+      }),
+    );
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+    expect(Object.keys(lastItems ?? {})).toEqual(["image/png"]);
+  });
+
+  it("saves a transparent PNG from the save menu", async () => {
+    const mounted = mount();
+    await mounted.slot.findByRole("button", { name: "Блок: Старт" });
+    fireEvent.click(
+      await mounted.slot.findByRole("button", { name: /^Сохранить$/u }),
+    );
+    fireEvent.click(
+      await mounted.slot.getByRole("menuitem", {
+        name: "PNG (прозрачный фон, 2×)",
+      }),
+    );
+    await waitFor(() => {
+      expect(mounted.savedFiles.length + rpcCalls(mounted.slot, "fs_list_dir").length)
+        .toBeGreaterThan(0);
+    });
+  });
+});
+
+describe("review regressions: minimap box, narrow preference and NaN guards", () => {
+  it("sizes the minimap box so the 184×124 svg never overflows", async () => {
+    const mounted = mount();
+    await mounted.slot.findByRole("button", { name: "Блок: Старт" });
+    const box = document.querySelector("[data-flow-minimap]") as HTMLElement;
+    expect(box.style.width).toBe("194px");
+    expect(box.style.height).toBe("134px");
+    expect(box.className).toContain("overflow-hidden");
+    const svg = box.querySelector("svg");
+    expect(svg?.getAttribute("width")).toBe("184");
+    expect(svg?.getAttribute("height")).toBe("124");
+  });
+
+  it("never overwrites the desktop preference from a narrow screen", async () => {
+    const mounted = mount();
+    await mounted.slot.findByRole("button", { name: "Блок: Старт" });
+    const setWidth = (value: number) => {
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        value,
+      });
+      fireEvent(window, new Event("resize"));
+    };
+
+    try {
+      // Desktop: visible by default, toggling it off is persisted.
+      fireEvent.click(mounted.slot.getByLabelText("Мини-карта"));
+      await waitFor(() => {
+        expect(mounted.slot.queryByLabelText("Мини-карта холста")).toBeNull();
+      });
+      expect(window.localStorage.getItem("bb:flow-diagrams:minimap")).toBe(
+        "off",
+      );
+
+      // Narrow: hidden by default, and the toggle is transient only.
+      setWidth(600);
+      await waitFor(() => {
+        expect(mounted.slot.queryByLabelText("Мини-карта холста")).toBeNull();
+      });
+      fireEvent.click(mounted.slot.getByLabelText("Мини-карта"));
+      await waitFor(() => {
+        expect(mounted.slot.getByLabelText("Мини-карта холста")).toBeTruthy();
+      });
+      expect(window.localStorage.getItem("bb:flow-diagrams:minimap")).toBe(
+        "off",
+      );
+
+      // Back on desktop the persisted value wins again…
+      setWidth(1024);
+      await waitFor(() => {
+        expect(mounted.slot.queryByLabelText("Мини-карта холста")).toBeNull();
+      });
+      // …and a later shrink resets the transient narrow state.
+      setWidth(600);
+      fireEvent.click(mounted.slot.getByLabelText("Мини-карта"));
+      await mounted.slot.findByLabelText("Мини-карта холста");
+      setWidth(1024);
+      setWidth(600);
+      await waitFor(() => {
+        expect(mounted.slot.queryByLabelText("Мини-карта холста")).toBeNull();
+      });
+      expect(window.localStorage.getItem("bb:flow-diagrams:minimap")).toBe(
+        "off",
+      );
+    } finally {
+      setWidth(1024);
+      mounted.slot.lifecycle.unmount();
+    }
+  });
+
+  it("ignores a non-finite pan target from the minimap", async () => {
+    const mounted = mount();
+    await mounted.slot.findByRole("button", { name: "Блок: Старт" });
+    const world = document.querySelector(
+      "[data-flow-world]",
+    ) as HTMLElement;
+    const before = world.style.transform;
+    const overview = mounted.slot.getByLabelText("Обзор диаграммы");
+
+    // An unmeasured/broken minimap yields NaN world coordinates; the canvas
+    // must keep its transform instead of rendering `translate(NaNpx)`.
+    const originalRect = overview.getBoundingClientRect.bind(overview);
+    overview.getBoundingClientRect = () =>
+      ({ left: Number.NaN, top: Number.NaN, width: 0, height: 0 }) as DOMRect;
+    try {
+      fireEvent.pointerDown(overview, {
+        button: 0,
+        pointerId: 77,
+        clientX: 20,
+        clientY: 20,
+      });
+      fireEvent.pointerUp(overview, {
+        button: 0,
+        pointerId: 77,
+        clientX: 20,
+        clientY: 20,
+      });
+      expect(world.style.transform).toBe(before);
+    } finally {
+      overview.getBoundingClientRect = originalRect;
+    }
+  });
+});
+
+describe("review regressions: frame toolbar geometry", () => {
+  it("clamps the floating toolbar inside the canvas", () => {
+    expect(
+      clampOverlayPosition(
+        { left: 900, top: 590 },
+        { width: 800, height: 600 },
+        { width: 288, height: 40 },
+      ),
+    ).toEqual({ left: 800 - 288 - 8, top: 600 - 40 - 8 });
+  });
+
+  it("keeps the minimum padding and does not clamp before measuring", () => {
+    expect(
+      clampOverlayPosition(
+        { left: -50, top: -20 },
+        { width: 800, height: 600 },
+        { width: 288, height: 40 },
+      ),
+    ).toEqual({ left: 8, top: 8 });
+    expect(
+      clampOverlayPosition(
+        { left: 420, top: 92 },
+        { width: 0, height: 0 },
+        { width: 288, height: 40 },
+      ),
+    ).toEqual({ left: 420, top: 92 });
+  });
+
+  it("survives NaN and Infinity input", () => {
+    const result = clampOverlayPosition(
+      { left: Number.NaN, top: Number.POSITIVE_INFINITY },
+      { width: Number.NaN, height: Number.NaN },
+      { width: 288, height: 40 },
+    );
+    expect(Number.isFinite(result.left)).toBe(true);
+    expect(Number.isFinite(result.top)).toBe(true);
+  });
+});
+
+describe("review regressions: frame lifecycle and copy guards", () => {
+  function frameHeader(): HTMLElement {
+    const header = document.querySelector(
+      "[data-flow-frame-header]",
+    ) as HTMLElement | null;
+    expect(header, "нет заголовка рамки").not.toBeNull();
+    return header as HTMLElement;
+  }
+
+  it("cancels a frame rename with Escape without committing on blur", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    fireEvent.click(await mounted.slot.findByLabelText("Добавить рамку"));
+
+    fireEvent.doubleClick(frameHeader());
+    const input = await mounted.slot.findByLabelText("Название рамки");
+    fireEvent.change(input, { target: { value: "Отменённая" } });
+    fireEvent.keyDown(input, { key: "Escape" });
+    fireEvent.blur(input);
+    await waitFor(() => {
+      expect(mounted.slot.queryByLabelText("Название рамки")).toBeNull();
+    });
+    // The frame is still selected: its toolbar survived the Escape.
+    await mounted.slot.findByLabelText("Удалить рамку");
+
+    mounted.slot.lifecycle.unmount();
+    await waitFor(() => expect(mounted.saves.length).toBeGreaterThan(0));
+    expect(mounted.saves.at(-1)?.frames[0]?.title).toBe("Рамка");
+  });
+
+  it("drops a stale frame selection when Undo removes the frame", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    fireEvent.click(await mounted.slot.findByLabelText("Добавить рамку"));
+    await mounted.slot.findByLabelText("Удалить рамку");
+
+    fireEvent.click(mounted.slot.getByLabelText("Отменить (⌘Z)"));
+    await waitFor(() => {
+      expect(document.querySelector("[data-flow-frame]")).toBeNull();
+    });
+    // No toolbar for a frame that no longer exists.
+    expect(mounted.slot.queryByLabelText("Удалить рамку")).toBeNull();
+  });
+
+  it("clears the frame selection on ⌘A", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    fireEvent.click(await mounted.slot.findByLabelText("Добавить рамку"));
+    await mounted.slot.findByLabelText("Удалить рамку");
+
+    fireEvent.keyDown(window, { key: "a", metaKey: true });
+    await waitFor(() => {
+      expect(mounted.slot.queryByLabelText("Удалить рамку")).toBeNull();
+    });
+    expect(
+      mounted.slot
+        .getByRole("button", { name: "Блок: Старт" })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+  });
+
+  it("resets frame editing when another diagram opens", async () => {
+    const mounted = mount();
+    await selectRoot(mounted);
+    fireEvent.click(await mounted.slot.findByLabelText("Добавить рамку"));
+    fireEvent.doubleClick(frameHeader());
+    await mounted.slot.findByLabelText("Название рамки");
+
+    fireEvent.click(await mounted.slot.findByLabelText("Открыть «Вторая»"));
+    await waitFor(() => {
+      expect(mounted.slot.queryByLabelText("Название рамки")).toBeNull();
+    });
+    expect(document.querySelector("[data-flow-frame]")).toBeNull();
+  });
+
+  it("shows a frame-only diagram without the empty-canvas hint", async () => {
+    const mounted = mount({
+      firstDocPatch: {
+        nodes: [],
+        edges: [],
+        frames: [
+          {
+            id: "frame_only",
+            title: "Только рамка",
+            color: "blue",
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 300,
+          },
+        ],
+      },
+    });
+    await mounted.slot.findByLabelText("Рамка: Только рамка");
+    expect(mounted.slot.queryByText("Добавьте первый блок")).toBeNull();
+  });
+});
+
+describe("review regressions: copy PNG re-entrancy", () => {
+  const proto = window.HTMLCanvasElement.prototype as unknown as Record<
+    string,
+    unknown
+  >;
+  let previousGetContext: unknown;
+  let previousToBlob: unknown;
+  const write = vi.fn<() => Promise<void>>();
+  let lastItems: Record<string, Blob> | null = null;
+
+  beforeEach(() => {
+    previousGetContext = proto.getContext;
+    previousToBlob = proto.toBlob;
+    proto.getContext = () => ({
+      scale: () => undefined,
+      drawImage: () => undefined,
+    });
+    proto.toBlob = (callback: (blob: Blob | null) => void) => {
+      callback(new Blob(["png-bytes"], { type: "image/png" }));
+    };
+    class FakeImage {
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      decoding = "";
+      naturalWidth = 800;
+      naturalHeight = 600;
+      set src(_value: string) {
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    vi.stubGlobal("Image", FakeImage);
+    class FakeClipboardItem {
+      constructor(items: Record<string, Blob>) {
+        lastItems = items;
+      }
+    }
+    vi.stubGlobal("ClipboardItem", FakeClipboardItem);
+    write.mockReset();
+    write.mockImplementation(async () => undefined);
+    lastItems = null;
+    vi.stubGlobal("navigator", { clipboard: { write } });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    proto.getContext = previousGetContext;
+    proto.toBlob = previousToBlob;
+  });
+
+  it("ignores a second copy while the first is still running", async () => {
+    const mounted = mount();
+    await mounted.slot.findByRole("button", { name: "Блок: Старт" });
+
+    const gate: { release: (() => void) | null } = { release: null };
+    write.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          gate.release = resolve;
+        }),
+    );
+
+    const button = mounted.slot.getByLabelText("Скопировать PNG");
+    fireEvent.click(button);
+    fireEvent.click(button);
+
+    // The save menu disables its copy items while a copy is in flight.
+    fireEvent.click(
+      mounted.slot.getByRole("button", { name: /^Сохранить$/u }),
+    );
+    const item = mounted.slot.getByRole("menuitem", {
+      name: "Копировать PNG в буфер",
+    }) as HTMLButtonElement;
+    expect(item.disabled).toBe(true);
+
+    // The rasterizer runs a microtask chain: wait until the clipboard write is
+    // actually pending, then release it.
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+    gate.release?.();
+    await waitFor(() => {
+      expect(mounted.slot.queryByText("Скопирован")).toBeTruthy();
+    });
+    expect(Object.keys(lastItems ?? {})).toEqual(["image/png"]);
+    await waitFor(() => {
+      const reopened = mounted.slot.getByRole("menuitem", {
+        name: "Копировать PNG в буфер",
+      }) as HTMLButtonElement;
+      expect(reopened.disabled).toBe(false);
+    });
   });
 });

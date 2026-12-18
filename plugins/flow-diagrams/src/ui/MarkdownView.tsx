@@ -247,8 +247,9 @@ function renderInline(
         if (fileName !== null) {
           return (
             <AssetImage
-              // Switching storage must not flash the other store's image.
-              key={`${options.storageScope}:${fileName}`}
+              // Duplicate images in one paragraph need distinct React keys;
+              // the storage scope keeps two stores from sharing a cached file.
+              key={`${index}:${options.storageScope}:${fileName}`}
               alt={token.alt}
               fileName={fileName}
               storageScope={options.storageScope}
